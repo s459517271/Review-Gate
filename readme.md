@@ -84,7 +84,7 @@ graph TD
 
 ## Installation
 
-**For the full V2 experience, please look at the V2 directory!**
+**For the full V2 experience, start with `V2/INSTALLATION.md`.** It documents the canonical shipped V2 files, including `V2/review-gate-v2-2.7.3.vsix`, `V2/ReviewGateV2.mdc`, the manifest-backed packaging helper, and the merge-safe MCP setup.
 
 ### V2 Installation (Recommended - MCP Integration)
 
@@ -92,7 +92,7 @@ graph TD
 
 #### Step 1: One-Click Technical Setup
 
-**macOS Installation (Fully Tested)**
+**macOS Installation**
 ```bash
 # Clone repository and navigate to V2 subdirectory
 git clone https://github.com/LakshmanTurlapati/Review-Gate.git
@@ -116,13 +116,38 @@ The installer automatically handles:
 - **Dependencies**: Package managers (Homebrew/Chocolatey), SoX (for speech), Python packages
 - **MCP Server**: Global installation with proper configuration
 - **Extension**: Cursor extension for the popup interface
-- **Configuration**: MCP integration setup with safe merging of existing configurations
+- **Configuration**: MCP integration setup that preserves existing MCP configuration by merging only the `review-gate-v2` entry
+
+#### Maintainer Packaging Contract
+
+If you need to validate or rebuild the shipped artifact, the repo now treats `V2/review-gate-v2-2.7.3.vsix` as the only canonical release file:
+
+```bash
+# From the repo root
+python3 scripts/package_review_gate_vsix.py --check
+
+# From V2/cursor-extension
+npm run package
+```
+
+Both commands read `V2/release-manifest.json`, keep `V2/ReviewGateV2.mdc` as the supported rule file, and target the same canonical VSIX path under `V2/`.
+
+#### GitHub Actions Build
+
+The repo also includes `.github/workflows/build-vsix.yml` for CI packaging. On pushes to `main`, pull requests, or manual dispatch, it:
+
+1. Validates `V2/release-manifest.json`
+2. Runs `python3 scripts/run_review_gate_regression_checks.py --suite release-surface`
+3. Builds the canonical VSIX with `npm run package`
+4. Uploads `V2/review-gate-v2-2.7.3.vsix` as a workflow artifact
+
+This workflow is intentionally build-only for now. It does not publish a GitHub Release, and it does not change the installation steps above.
 
 #### Alternative: Manual Extension Installation
 
 If the automatic installer doesn't install the extension properly, you can install it manually:
 
-1. **Download Extension**: Get `review-gate-v2-2.7.3.vsix` from the V2 directory
+1. **Download Extension**: Use `V2/review-gate-v2-2.7.3.vsix`, the canonical shipped artifact
 2. **Open Cursor**: Launch Cursor IDE
 3. **Extensions Panel**: Press `Cmd/Ctrl+Shift+X` to open Extensions
 4. **Install from VSIX**: Click the `...` menu → "Install from VSIX..."
@@ -138,6 +163,8 @@ If the automatic installer doesn't install the extension properly, you can insta
 3. **Find Rules Section**: Look for "Rules" or "AI Rules" in the settings
 4. **Paste & Save**: Paste the entire V2 rule content and save
 5. **Restart Cursor**: Restart Cursor completely for the rule to take effect
+
+If you ever edit `~/.cursor/mcp.json` manually, preserve existing MCP server entries and merge the `review-gate-v2` configuration instead of replacing the whole file.
 
 ### V1 Installation (Original Terminal-Based)
 
@@ -222,9 +249,9 @@ cat ~/.cursor/mcp.json
 * **MCP SERVER RUNS LOCALLY:** The rule uses a local MCP server that integrates with Cursor. The installer sets this up automatically.
 * **SPEECH PROCESSING IS LOCAL:** Your voice is processed locally using Faster-Whisper AI - nothing goes to the cloud.
 * **PLATFORM COMPATIBILITY:** 
-  - **macOS**: Fully tested and works flawlessly
-  - **Windows**: Implemented and supported
-  - **Linux**: Should work but not extensively tested
+  - **macOS**: Primary development path with automated coverage; native installer and live Cursor validation remain tracked follow-up checks
+  - **Windows**: Implemented and supported, with native shell smoke still environment-dependent
+  - **Linux**: Supported path, but less battle-tested than macOS
 * **PYTHON & SOX NEEDED:** The installer handles these, but your system needs to support Python 3 and SoX for speech functionality.
 * **CURSOR UPDATES MIGHT CHANGE THINGS:** Future Cursor versions could affect how this rule behaves. What works today might need tweaks tomorrow!
 * **REMEMBER THE RULE:** The MCP server is just the engine - you MUST copy the V2 rule to your Cursor settings for automatic activation!

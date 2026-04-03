@@ -16,27 +16,60 @@ function Write-Header-Log { param([string]$Message) Write-Host "$Message" -Foreg
 
 # Get script directory
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
+$ReleaseHelper = Join-Path $RepoRoot "scripts\package_review_gate_vsix.py"
+$SmokeMode = $env:REVIEW_GATE_SMOKE -eq "1"
+$SkipDepInstall = $SmokeMode -or ($env:REVIEW_GATE_SKIP_DEP_INSTALL -eq "1")
+$SkipExtensionInstall = $SmokeMode -or ($env:REVIEW_GATE_SKIP_EXTENSION_INSTALL -eq "1")
+$SkipServerSmoke = $SmokeMode -or ($env:REVIEW_GATE_SKIP_SERVER_SMOKE -eq "1")
+$IsWindowsPlatform = (-not $PSVersionTable.Platform) -or ($PSVersionTable.Platform -eq "Win32NT")
 
 Write-Header-Log "🚀 Review Gate V2 - Windows Installation"
 Write-Header-Log "========================================="
 Write-Host ""
 
 # Check if running on Windows
-if ($PSVersionTable.Platform -and $PSVersionTable.Platform -ne "Win32NT") {
+if (-not $IsWindowsPlatform -and -not $SmokeMode) {
     Write-Error-Log "This script is designed for Windows only"
     exit 1
 }
 
+if ($SmokeMode) {
+    if (-not $env:REVIEW_GATE_TEST_HOME) {
+        Write-Error-Log "REVIEW_GATE_TEST_HOME is required when REVIEW_GATE_SMOKE=1"
+        exit 1
+    }
+    if (-not $env:REVIEW_GATE_TEST_INSTALL_DIR) {
+        Write-Error-Log "REVIEW_GATE_TEST_INSTALL_DIR is required when REVIEW_GATE_SMOKE=1"
+        exit 1
+    }
+
+    $env:USERPROFILE = [System.IO.Path]::GetFullPath($env:REVIEW_GATE_TEST_HOME)
+    $env:APPDATA = Join-Path $env:USERPROFILE "AppData\Roaming"
+    $env:LOCALAPPDATA = Join-Path $env:USERPROFILE "AppData\Local"
+    New-Item -Path $env:USERPROFILE -ItemType Directory -Force | Out-Null
+    New-Item -Path $env:APPDATA -ItemType Directory -Force | Out-Null
+    New-Item -Path $env:LOCALAPPDATA -ItemType Directory -Force | Out-Null
+    Write-Info-Log "Smoke mode enabled with USERPROFILE redirected to: $env:USERPROFILE"
+    Write-Info-Log "Smoke install root redirected to: $env:REVIEW_GATE_TEST_INSTALL_DIR"
+}
+
 # Check for admin privileges for package manager installation
-$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")
-if (-not $isAdmin) {
-    Write-Warning-Log "Administrator privileges recommended for package installations"
-    Write-Info-Log "Some features may require manual installation"
+if ($IsWindowsPlatform) {
+    $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")
+    if (-not $isAdmin) {
+        Write-Warning-Log "Administrator privileges recommended for package installations"
+        Write-Info-Log "Some features may require manual installation"
+    }
+} elseif ($SmokeMode) {
+    Write-Info-Log "Skipping Windows privilege checks in smoke mode"
 }
 
 # Check if Scoop is installed, if not install it
 Write-Progress-Log "Checking for Scoop package manager..."
-if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+if ($SkipDepInstall) {
+    Write-Info-Log "Skipping package-manager dependency installation"
+} elseif (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
     Write-Progress-Log "Installing Scoop..."
     try {
         Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
@@ -54,7 +87,9 @@ if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
 
 # Install SoX for speech-to-text
 Write-Progress-Log "Installing SoX for speech-to-text..."
-if (-not (Get-Command sox -ErrorAction SilentlyContinue)) {
+if ($SkipDepInstall) {
+    Write-Info-Log "Skipping SoX installation in smoke mode"
+} elseif (-not (Get-Command sox -ErrorAction SilentlyContinue)) {
     try {
         scoop bucket add extras
         scoop install sox
@@ -69,7 +104,9 @@ if (-not (Get-Command sox -ErrorAction SilentlyContinue)) {
 
 # Validate SoX installation and microphone access
 Write-Progress-Log "Validating SoX and microphone setup..."
-if (Get-Command sox -ErrorAction SilentlyContinue) {
+if ($SkipDepInstall) {
+    Write-Info-Log "Skipping SoX validation in smoke mode"
+} elseif (Get-Command sox -ErrorAction SilentlyContinue) {
     try {
         $soxVersion = & sox --version 2>$null | Select-Object -First 1
         Write-Success-Log "SoX found: $soxVersion"
@@ -136,9 +173,24 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue) -and -not (Get-Comma
     }
 }
 
+function Get-ReleaseField {
+    param([string]$Field)
+
+    $value = & $pythonCmd $ReleaseHelper --field $Field
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to read release metadata field '$Field'"
+    }
+    return $value.Trim()
+}
+
 # Create global Cursor extensions directory
-$CursorExtensionsDir = Join-Path $env:USERPROFILE "cursor-extensions"
-$ReviewGateDir = Join-Path $CursorExtensionsDir "review-gate-v2"
+if ($SmokeMode) {
+    $ReviewGateDir = [System.IO.Path]::GetFullPath($env:REVIEW_GATE_TEST_INSTALL_DIR)
+    $CursorExtensionsDir = Split-Path -Parent $ReviewGateDir
+} else {
+    $CursorExtensionsDir = Join-Path $env:USERPROFILE "cursor-extensions"
+    $ReviewGateDir = Join-Path $CursorExtensionsDir "review-gate-v2"
+}
 
 Write-Progress-Log "Creating global installation directory..."
 New-Item -Path $ReviewGateDir -ItemType Directory -Force | Out-Null
@@ -166,55 +218,72 @@ if (Test-Path $requirementsSrc) {
 Write-Progress-Log "Creating Python virtual environment..."
 Set-Location $ReviewGateDir
 
-# Check if venv module is available
-if (-not (Get-Command python -ErrorAction SilentlyContinue | Where-Object { $_.Source -like "*venv*" })) {
-    Write-Warning-Log "venv module not found. Installing venv..."
+# Create virtual environment, with a non-smoke fallback for older Python installs.
+$venvCreated = $false
+try {
+    & $pythonCmd -m venv venv
+    $venvCreated = $LASTEXITCODE -eq 0
+} catch {
+    $venvCreated = $false
+}
+
+if (-not $venvCreated -and -not $SkipDepInstall) {
+    Write-Warning-Log "venv module bootstrap failed. Installing virtualenv..."
     & $pythonCmd -m ensurepip
     & $pythonCmd -m pip install --upgrade pip
     & $pythonCmd -m pip install virtualenv
+    & $pythonCmd -m venv venv
+    $venvCreated = $LASTEXITCODE -eq 0
 }
 
-# Create virtual environment
-& $pythonCmd -m venv venv
+if (-not $venvCreated) {
+    Write-Error-Log "Failed to create virtual environment"
+    exit 1
+}
+
+$venvDir = Join-Path $ReviewGateDir "venv"
 
 # Activate virtual environment and install dependencies
-Write-Progress-Log "Installing Python dependencies..."
-$venvActivate = Join-Path $ReviewGateDir "venv\Scripts\Activate.ps1"
-$venvPython = Join-Path $ReviewGateDir "venv\Scripts\python.exe"
+$venvPython = @(
+    (Join-Path $venvDir "Scripts\python.exe"),
+    (Join-Path $venvDir "bin\python")
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
-if (Test-Path $venvActivate) {
-    & $venvActivate
-    & $venvPython -m pip install --upgrade pip
-    
-    # Install core dependencies first
-    Write-Progress-Log "Installing core dependencies (mcp, pillow)..."
-    & $venvPython -m pip install mcp>=1.9.2 Pillow>=10.0.0 asyncio typing-extensions>=4.14.0
-    
-    # Install faster-whisper with error handling for Windows
-    Write-Progress-Log "Installing faster-whisper for speech-to-text..."
-    try {
-        & $venvPython -m pip install faster-whisper>=1.0.0
-        Write-Success-Log "faster-whisper installed successfully"
-    } catch {
-        Write-Warning-Log "faster-whisper installation failed - trying alternative approach"
+if ($venvPython) {
+    if ($SkipDepInstall) {
+        Write-Info-Log "Skipping Python dependency installation"
+    } else {
+        Write-Progress-Log "Installing Python dependencies..."
+        & $venvPython -m pip install --upgrade pip
+        
+        # Install core dependencies first
+        Write-Progress-Log "Installing core dependencies (mcp, pillow)..."
+        & $venvPython -m pip install "mcp>=1.9.2" "Pillow>=10.0.0" "asyncio" "typing-extensions>=4.14.0"
+        
+        # Install faster-whisper with error handling for Windows
+        Write-Progress-Log "Installing faster-whisper for speech-to-text..."
         try {
-            # Try CPU-only installation for Windows compatibility
-            & $venvPython -m pip install faster-whisper>=1.0.0 --no-deps
-            & $venvPython -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-            Write-Success-Log "faster-whisper installed with CPU-only dependencies"
+            & $venvPython -m pip install "faster-whisper>=1.0.0"
+            Write-Success-Log "faster-whisper installed successfully"
         } catch {
-            Write-Error-Log "faster-whisper installation failed"
-            Write-Info-Log "Speech-to-text will be disabled"
-            Write-Info-Log "Common fixes:"
-            Write-Step-Log "   • Install Visual Studio Build Tools"
-            Write-Step-Log "   • Or use Windows Subsystem for Linux (WSL)"
-            Write-Step-Log "   • You can manually install later: pip install faster-whisper"
+            Write-Warning-Log "faster-whisper installation failed - trying alternative approach"
+            try {
+                # Try CPU-only installation for Windows compatibility
+                & $venvPython -m pip install "faster-whisper>=1.0.0" --no-deps
+                & $venvPython -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+                Write-Success-Log "faster-whisper installed with CPU-only dependencies"
+            } catch {
+                Write-Error-Log "faster-whisper installation failed"
+                Write-Info-Log "Speech-to-text will be disabled"
+                Write-Info-Log "Common fixes:"
+                Write-Step-Log "   • Install Visual Studio Build Tools"
+                Write-Step-Log "   • Or use Windows Subsystem for Linux (WSL)"
+                Write-Step-Log "   • You can manually install later: pip install faster-whisper"
+            }
         }
     }
-    
-    deactivate
 } else {
-    Write-Error-Log "Failed to create virtual environment"
+    Write-Error-Log "Virtual environment Python executable not found"
     exit 1
 }
 
@@ -225,152 +294,138 @@ $CursorMcpFile = Join-Path $env:USERPROFILE ".cursor\mcp.json"
 Write-Progress-Log "Configuring MCP servers..."
 $CursorDir = Join-Path $env:USERPROFILE ".cursor"
 New-Item -Path $CursorDir -ItemType Directory -Force | Out-Null
+$HelperScript = Join-Path $ScriptDir "update_mcp_config.py"
+$TemplateFile = Join-Path $ScriptDir "mcp.json"
+
+if (-not (Test-Path $HelperScript)) {
+    Write-Error-Log "MCP config helper not found: $HelperScript"
+    exit 1
+}
+
+if (-not (Test-Path $TemplateFile)) {
+    Write-Error-Log "MCP config template not found: $TemplateFile"
+    exit 1
+}
 
 # Backup existing MCP configuration if it exists
+$BackupFile = $null
+$HadExistingMcpConfig = Test-Path $CursorMcpFile
 if (Test-Path $CursorMcpFile) {
     $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
     $BackupFile = "$CursorMcpFile.backup.$timestamp"
     Write-Info-Log "Backing up existing MCP configuration to: $BackupFile"
     Copy-Item $CursorMcpFile $BackupFile -Force
-    
-    # Check if the existing config is valid JSON
-    try {
-        $existingConfig = Get-Content $CursorMcpFile -Raw | ConvertFrom-Json
-        $existingServers = $existingConfig.mcpServers
-        if (-not $existingServers) {
-            $existingServers = @{}
-        }
-        # Remove review-gate-v2 if it exists (we'll add the new one)
-        if ($existingServers.PSObject.Properties.Name -contains "review-gate-v2") {
-            $existingServers.PSObject.Properties.Remove("review-gate-v2")
-        }
-        Write-Success-Log "Found existing MCP servers, merging configurations"
-    } catch {
-        Write-Warning-Log "Existing MCP config has invalid JSON format"
-        Write-Info-Log "Creating new configuration file"
-        $existingServers = @{}
-    }
 } else {
     Write-Info-Log "Creating new MCP configuration file"
-    $existingServers = @{}
 }
 
-# Create simplified MCP configuration
-Write-Progress-Log "Creating MCP configuration..."
-
-# Use simplified approach - create basic config with just Review Gate V2
-if (Test-Path $CursorMcpFile) {
-    Write-Success-Log "Found existing MCP configuration, will merge servers"
-    $hasExistingServers = $true
-else {
-    Write-Info-Log "Creating new MCP configuration file"
-    $hasExistingServers = $false
-}
-
-# Create the configuration using simplified PowerShell approach
-$pythonPath = $venvPython -replace '\\', '/'
-$mcpScriptPath = (Join-Path $ReviewGateDir "review_gate_v2_mcp.py") -replace '\\', '/'
-$reviewGateDirPath = $ReviewGateDir -replace '\\', '/'
-
-$reviewGateServerConfig = @"
-    "review-gate-v2": {
-      "command": "$pythonPath",
-      "args": ["$mcpScriptPath"],
-      "env": {
-        "PYTHONPATH": "$reviewGateDirPath",
-        "PYTHONUNBUFFERED": "1",
-        "REVIEW_GATE_MODE": "cursor_integration"
-      }
-    }
-"@
-
-# Create basic MCP configuration with Review Gate V2
-$mcpConfig = @"
-{
-  "mcpServers": {
-$reviewGateServerConfig
-  }
-}
-"@
-
+# Run update_mcp_config.py merge to preserve existing MCP servers
+Write-Progress-Log "Updating MCP configuration..."
 try {
-    Set-Content -Path $CursorMcpFile -Value $mcpConfig -Encoding UTF8
+    & $pythonCmd $HelperScript merge `
+        --config $CursorMcpFile `
+        --template $TemplateFile `
+        --server-name review-gate-v2 `
+        --install-dir $ReviewGateDir `
+        --python-cmd $venvPython
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "update_mcp_config.py exited with code $LASTEXITCODE"
+    }
+
     Write-Success-Log "MCP configuration updated successfully at: $CursorMcpFile"
-    Write-Header-Log "Total MCP servers configured: 1"
-    Write-Step-Log "  • review-gate-v2 (Review Gate V2)"
 } catch {
-    Write-Error-Log "Failed to create MCP configuration"
+    Write-Error-Log "Failed to update MCP configuration: $($_.Exception.Message)"
     if (Test-Path $BackupFile) {
         Write-Progress-Log "Restoring from backup..."
         Copy-Item $BackupFile $CursorMcpFile -Force
         Write-Success-Log "Backup restored"
+    } elseif (-not $HadExistingMcpConfig -and (Test-Path $CursorMcpFile)) {
+        Remove-Item $CursorMcpFile -Force -ErrorAction SilentlyContinue
     } else {
-        Write-Error-Log "No backup available, installation failed"
-        exit 1
+        Write-Error-Log "No backup available for MCP configuration restore"
     }
+    exit 1
 }
 
 # Test MCP server
 Write-Progress-Log "Testing MCP server..."
 Set-Location $ReviewGateDir
-try {
-    $testJob = Start-Job -ScriptBlock {
-        param($venvPython, $reviewGateDir)
-        & $venvPython (Join-Path $reviewGateDir "review_gate_v2_mcp.py")
-    } -ArgumentList $venvPython, $ReviewGateDir
-    
-    Start-Sleep -Seconds 5
-    Stop-Job $testJob -ErrorAction SilentlyContinue
-    $testOutput = Receive-Job $testJob -ErrorAction SilentlyContinue
-    Remove-Job $testJob -Force -ErrorAction SilentlyContinue
-    
-    if ($testOutput -match "Review Gate 2.0 server initialized") {
-        Write-Success-Log "MCP server test successful"
-    } else {
-        Write-Warning-Log "MCP server test inconclusive (may be normal)"
+if ($SkipServerSmoke) {
+    Write-Info-Log "Skipping MCP server smoke test"
+} else {
+    try {
+        $testJob = Start-Job -ScriptBlock {
+            param($venvPython, $reviewGateDir)
+            & $venvPython (Join-Path $reviewGateDir "review_gate_v2_mcp.py")
+        } -ArgumentList $venvPython, $ReviewGateDir
+        
+        Start-Sleep -Seconds 5
+        Stop-Job $testJob -ErrorAction SilentlyContinue
+        $testOutput = Receive-Job $testJob -ErrorAction SilentlyContinue
+        Remove-Job $testJob -Force -ErrorAction SilentlyContinue
+        
+        if ($testOutput -match "Review Gate 2.0 server initialized") {
+            Write-Success-Log "MCP server test successful"
+        } else {
+            Write-Warning-Log "MCP server test inconclusive (may be normal)"
+        }
+    } catch {
+        Write-Warning-Log "MCP server test failed (may be normal)"
     }
-} catch {
-    Write-Warning-Log "MCP server test failed (may be normal)"
 }
 
 # Install Cursor extension
-$ExtensionFile = Join-Path $ScriptDir "cursor-extension\review-gate-v2-2.7.3.vsix"
+if (-not (Test-Path $ReleaseHelper)) {
+    Write-Error-Log "Release helper not found: $ReleaseHelper"
+    exit 1
+}
+
+$ExtensionBaseName = Get-ReleaseField "artifact_basename"
+$CanonicalVsixRepoPath = (Get-ReleaseField "canonical_vsix_path") -replace "/", [System.IO.Path]::DirectorySeparatorChar
+$RuleRepoPath = (Get-ReleaseField "rule_path") -replace "/", [System.IO.Path]::DirectorySeparatorChar
+$ExtensionFile = Join-Path $RepoRoot $CanonicalVsixRepoPath
+$InstalledExtensionFile = Join-Path $ReviewGateDir $ExtensionBaseName
 if (Test-Path $ExtensionFile) {
     Write-Progress-Log "Installing Cursor extension..."
     
     # Copy extension to installation directory
-    Copy-Item $ExtensionFile $ReviewGateDir -Force
+    Copy-Item $ExtensionFile $InstalledExtensionFile -Force
     
     # Try automated installation first
     $ExtensionInstalled = $false
-    $cursorPaths = @(
-        "${env:ProgramFiles}\Cursor\resources\app\bin\cursor.cmd",
-        "${env:LOCALAPPDATA}\Programs\cursor\resources\app\bin\cursor.cmd",
-        "${env:ProgramFiles(x86)}\Cursor\resources\app\bin\cursor.cmd"
-    )
-    
-    foreach ($cursorCmd in $cursorPaths) {
-        if (Test-Path $cursorCmd) {
-            Write-Progress-Log "Attempting automated extension installation..."
-            try {
-                & $cursorCmd --install-extension $ExtensionFile | Out-Null
-                Write-Success-Log "Extension installed automatically via command line"
-                $ExtensionInstalled = $true
-                break
-            } catch {
-                Write-Warning-Log "Automated installation failed: $($_.Exception.Message)"
+    if ($SkipExtensionInstall) {
+        Write-Info-Log "Skipping automated Cursor extension installation"
+    } else {
+        $cursorPaths = @(
+            "${env:ProgramFiles}\Cursor\resources\app\bin\cursor.cmd",
+            "${env:LOCALAPPDATA}\Programs\cursor\resources\app\bin\cursor.cmd",
+            "${env:ProgramFiles(x86)}\Cursor\resources\app\bin\cursor.cmd"
+        )
+        
+        foreach ($cursorCmd in $cursorPaths) {
+            if (Test-Path $cursorCmd) {
+                Write-Progress-Log "Attempting automated extension installation..."
+                try {
+                    & $cursorCmd --install-extension $InstalledExtensionFile | Out-Null
+                    Write-Success-Log "Extension installed automatically via command line"
+                    $ExtensionInstalled = $true
+                    break
+                } catch {
+                    Write-Warning-Log "Automated installation failed: $($_.Exception.Message)"
+                }
             }
         }
     }
     
     # If automated installation failed, provide manual instructions
-    if (-not $ExtensionInstalled) {
+    if (-not $ExtensionInstalled -and -not $SkipExtensionInstall) {
         Write-Header-Log "MANUAL EXTENSION INSTALLATION REQUIRED:"
         Write-Info-Log "Please complete the extension installation manually:"
         Write-Step-Log "1. Open Cursor IDE"
         Write-Step-Log "2. Press Ctrl+Shift+P"
         Write-Step-Log "3. Type 'Extensions: Install from VSIX'"
-        Write-Step-Log "4. Select: $ReviewGateDir\review-gate-v2-2.7.3.vsix"
+        Write-Step-Log "4. Select: $InstalledExtensionFile"
         Write-Step-Log "5. Restart Cursor when prompted"
         Write-Host ""
         
@@ -396,22 +451,23 @@ if (Test-Path $ExtensionFile) {
         }
     }
 } else {
-    Write-Error-Log "Extension file not found: $ExtensionFile"
-    Write-Info-Log "Please ensure the extension is built in cursor-extension\ directory"
-    Write-Info-Log "Or install manually from the Cursor Extensions marketplace"
+    Write-Error-Log "Canonical extension file not found: $ExtensionFile"
+    Write-Info-Log "Package the canonical release artifact with: cd $ScriptDir\cursor-extension; npm run package"
+    exit 1
 }
 
 # Install global rule (optional) - Windows-specific directory
 $CursorRulesDir = Join-Path $env:APPDATA "Cursor\User\rules"
-$ruleFile = Join-Path $ScriptDir "ReviewGate.mdc"
-if (Test-Path $ruleFile) {
+$RuleFileName = Split-Path -Leaf $RuleRepoPath
+$RuleSourceFile = Join-Path $RepoRoot $RuleRepoPath
+$InstalledRuleFile = Join-Path $CursorRulesDir $RuleFileName
+if (Test-Path $RuleSourceFile) {
     Write-Progress-Log "Installing global rule..."
     New-Item -Path $CursorRulesDir -ItemType Directory -Force | Out-Null
-    Copy-Item $ruleFile $CursorRulesDir -Force
-    Write-Success-Log "Global rule installed to: $CursorRulesDir"
-} elseif (Test-Path $ruleFile) {
-    Write-Warning-Log "Could not determine Cursor rules directory"
-    Write-Info-Log "Global rule available at: $ruleFile"
+    Copy-Item $RuleSourceFile $InstalledRuleFile -Force
+    Write-Success-Log "Global rule installed to: $InstalledRuleFile"
+} else {
+    Write-Warning-Log "Global rule file not found: $RuleSourceFile"
 }
 
 # Clean up any existing temp files
@@ -427,8 +483,8 @@ Write-Host ""
 Write-Header-Log "Installation Summary:"
 Write-Step-Log "   • MCP Server: $ReviewGateDir"
 Write-Step-Log "   • MCP Config: $CursorMcpFile"
-Write-Step-Log "   • Extension: $ReviewGateDir\review-gate-v2-2.7.3.vsix"
-Write-Step-Log "   • Global Rule: $CursorRulesDir\ReviewGate.mdc"
+Write-Step-Log "   • Extension: $InstalledExtensionFile"
+Write-Step-Log "   • Global Rule: $InstalledRuleFile"
 Write-Host ""
 Write-Header-Log "Testing Your Installation:"
 Write-Step-Log "1. Restart Cursor completely"

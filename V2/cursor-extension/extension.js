@@ -1,8 +1,24 @@
 const vscode = require('vscode');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
+const IPC_PROTOCOL_VERSION = 'review-gate-v2-session-v1';
+
+function svgToDataUri(svgMarkup) {
+    return `data:image/svg+xml;base64,${Buffer.from(svgMarkup).toString('base64')}`;
+}
+
+const WEBVIEW_ICON_URIS = Object.freeze({
+    microphone: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M12 14a3 3 0 0 0 3-3V7a3 3 0 1 0-6 0v4a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0a7 7 0 0 1-6 6.93V21h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-3.07A7 7 0 0 1 5 11a1 1 0 1 1 2 0a5 5 0 0 0 10 0Z"/></svg>`),
+    stop: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect fill="black" x="7" y="7" width="10" height="10" rx="2"/></svg>`),
+    spinner: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M12 2a10 10 0 1 0 10 10h-3a7 7 0 1 1-7-7V2Z"/></svg>`),
+    image: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M6 4a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3H6Zm0 2h12a1 1 0 0 1 1 1v6.59l-2.29-2.3a1 1 0 0 0-1.42 0l-1.79 1.8-2.79-2.8a1 1 0 0 0-1.42 0L5 15.59V7a1 1 0 0 1 1-1Zm3 2.5A1.5 1.5 0 1 1 9 11.5a1.5 1.5 0 0 1 0-3ZM6.41 18l3.59-3.59 2.79 2.8a1 1 0 0 0 1.42 0l1.79-1.8L19 18H6.41Z"/></svg>`),
+    send: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M11 20V8.83L8.41 11.4A1 1 0 0 1 7 10l4.3-4.3a1 1 0 0 1 1.4 0L17 10a1 1 0 1 1-1.41 1.41L13 8.83V20a1 1 0 1 1-2 0Z"/></svg>`),
+    close: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M7.7 6.3a1 1 0 0 0-1.4 1.4L10.59 12 6.3 16.3a1 1 0 1 0 1.4 1.4L12 13.41l4.3 4.29a1 1 0 0 0 1.4-1.4L13.41 12l4.29-4.3a1 1 0 0 0-1.4-1.4L12 10.59 7.7 6.3Z"/></svg>`),
+    drop: svgToDataUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="black" d="M11 4a1 1 0 1 1 2 0v7.17l2.59-2.58A1 1 0 1 1 17 10l-4.3 4.3a1 1 0 0 1-1.4 0L7 10a1 1 0 1 1 1.41-1.41L11 11.17V4Zm-6 13a1 1 0 0 1 1 1v1h12v-1a1 1 0 1 1 2 0v1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-1a1 1 0 0 1 1-1Z"/></svg>`)
+});
 
 // Cross-platform temp directory helper
 function getTempPath(filename) {
@@ -14,23 +30,998 @@ function getTempPath(filename) {
     }
 }
 
+function sanitizeRuntimeComponent(value, fallback = 'unknown-user') {
+    const sanitized = String(value || '')
+        .trim()
+        .replace(/[^A-Za-z0-9._-]/g, '_')
+        .replace(/^[._-]+|[._-]+$/g, '');
+
+    return sanitized || fallback;
+}
+
+function getRuntimeUserId() {
+    const candidates = [
+        process.env.REVIEW_GATE_USER_ID,
+        process.env.USER,
+        process.env.USERNAME
+    ];
+
+    try {
+        candidates.push(os.userInfo().username);
+    } catch (error) {
+        // Ignore userInfo lookup failures and fall back to "unknown-user".
+    }
+
+    for (const candidate of candidates) {
+        if (candidate && String(candidate).trim()) {
+            return sanitizeRuntimeComponent(candidate, 'unknown-user');
+        }
+    }
+
+    return 'unknown-user';
+}
+
+function ensureDirectory(directoryPath) {
+    fs.mkdirSync(directoryPath, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+        try {
+            fs.chmodSync(directoryPath, 0o700);
+        } catch (error) {
+            // Ignore chmod failures on filesystems that do not support POSIX permissions.
+        }
+    }
+    return directoryPath;
+}
+
+function getRuntimeRoot() {
+    return ensureDirectory(path.join(getTempPath(''), 'review-gate-v2', getRuntimeUserId()));
+}
+
+function getSessionsRoot() {
+    return ensureDirectory(path.join(getRuntimeRoot(), 'sessions'));
+}
+
+function getSessionId(triggerId) {
+    return sanitizeRuntimeComponent(triggerId, 'session');
+}
+
+function getSessionPath(triggerId) {
+    return path.join(getSessionsRoot(), getSessionId(triggerId));
+}
+
+function getSessionDir(triggerId) {
+    return ensureDirectory(getSessionPath(triggerId));
+}
+
+const SESSION_FILE_NAMES = {
+    trigger: 'review_gate_trigger_{triggerId}.json',
+    ack: 'review_gate_ack_{triggerId}.json',
+    response: 'review_gate_response_{triggerId}.json',
+    speechTrigger: 'review_gate_speech_trigger_{triggerId}.json',
+    speechResponse: 'review_gate_speech_response_{triggerId}.json'
+};
+const STATUS_FILE_NAME = 'review_gate_status.json';
+const RUNTIME_SECRET_FILE_NAME = 'review_gate_runtime_secret';
+const INITIAL_TRIGGER_MAX_AGE_MS = 15 * 1000;
+const STATUS_HEARTBEAT_MAX_AGE_MS = 30 * 1000;
+const SESSION_STALE_MAX_AGE_MS = 10 * 60 * 1000;
+const STALE_CLEANUP_INTERVAL_MS = 30 * 1000;
+
+function getSessionFileName(kind, triggerId) {
+    const sessionId = getSessionId(triggerId);
+    return SESSION_FILE_NAMES[kind].replace('{triggerId}', sessionId);
+}
+
+function getSessionFilePath(kind, triggerId) {
+    const sessionId = getSessionId(triggerId);
+    return path.join(getSessionDir(sessionId), getSessionFileName(kind, sessionId));
+}
+
+function getExistingSessionFilePath(kind, triggerId) {
+    const sessionId = getSessionId(triggerId);
+    return path.join(getSessionPath(sessionId), getSessionFileName(kind, sessionId));
+}
+
+function getStatusFilePath() {
+    return path.join(getRuntimeRoot(), STATUS_FILE_NAME);
+}
+
+function getRuntimeSecretPath() {
+    return path.join(getRuntimeRoot(), RUNTIME_SECRET_FILE_NAME);
+}
+
+function isPathWithinRuntimeRoot(candidatePath, runtimeRoot) {
+    const relativePath = path.relative(runtimeRoot, candidatePath);
+    return relativePath === '' || (!relativePath.startsWith('..') && !path.isAbsolute(relativePath));
+}
+
+function assertSafeRuntimePath(targetPath, options = {}) {
+    const runtimeRoot = fs.realpathSync.native(getRuntimeRoot());
+    const normalizedPath = path.resolve(targetPath);
+
+    let chainTarget = normalizedPath;
+    if (options.allowMissing && !fs.existsSync(normalizedPath)) {
+        chainTarget = path.dirname(normalizedPath);
+    }
+
+    const resolvedChainTarget = fs.realpathSync.native(chainTarget);
+    if (!isPathWithinRuntimeRoot(resolvedChainTarget, runtimeRoot)) {
+        throw new Error(`Runtime path escapes Review Gate root: ${targetPath}`);
+    }
+
+    let currentPath = resolvedChainTarget;
+    while (true) {
+        const stats = fs.lstatSync(currentPath);
+        if (stats.isSymbolicLink()) {
+            throw new Error(`Refusing symlinked runtime path: ${currentPath}`);
+        }
+        if (currentPath === resolvedChainTarget) {
+            if (options.expectFile && !stats.isFile()) {
+                throw new Error(`Refusing non-regular runtime file: ${currentPath}`);
+            }
+            if (options.expectDirectory && !stats.isDirectory()) {
+                throw new Error(`Refusing non-directory runtime path: ${currentPath}`);
+            }
+        }
+        if (currentPath === runtimeRoot) {
+            break;
+        }
+        const parentPath = path.dirname(currentPath);
+        if (parentPath === currentPath) {
+            break;
+        }
+        currentPath = parentPath;
+    }
+
+    return normalizedPath;
+}
+
+function readJsonFileSafely(filePath) {
+    assertSafeRuntimePath(filePath, { expectFile: true });
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+function writeJsonAtomically(filePath, payload) {
+    ensureDirectory(path.dirname(filePath));
+    assertSafeRuntimePath(path.dirname(filePath), { expectDirectory: true });
+
+    try {
+        assertSafeRuntimePath(filePath, { expectFile: true });
+    } catch (error) {
+        if (error.code !== 'ENOENT') {
+            throw error;
+        }
+    }
+
+    const tempPath = path.join(
+        path.dirname(filePath),
+        `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`
+    );
+    const serialized = JSON.stringify(payload, null, 2);
+    let fileDescriptor;
+
+    try {
+        fileDescriptor = fs.openSync(tempPath, 'w', 0o600);
+        fs.writeFileSync(fileDescriptor, serialized, 'utf8');
+        fs.fsyncSync(fileDescriptor);
+    } finally {
+        if (fileDescriptor !== undefined) {
+            fs.closeSync(fileDescriptor);
+        }
+    }
+
+    try {
+        fs.renameSync(tempPath, filePath);
+        try {
+            const directoryDescriptor = fs.openSync(path.dirname(filePath), 'r');
+            try {
+                fs.fsyncSync(directoryDescriptor);
+            } finally {
+                fs.closeSync(directoryDescriptor);
+            }
+        } catch (error) {
+            // Ignore directory fsync failures on platforms that do not support them.
+        }
+    } finally {
+        if (fs.existsSync(tempPath)) {
+            fs.unlinkSync(tempPath);
+        }
+    }
+}
+
+function buildSessionEnvelope(triggerId, sessionContract, source = 'review_gate_extension') {
+    const contract = sessionContract || getSessionContract(triggerId);
+    if (!contract) {
+        throw new Error(`Missing active session contract for trigger ${triggerId || 'unknown'}`);
+    }
+
+    return {
+        trigger_id: contract.triggerId,
+        protocol_version: contract.protocolVersion,
+        session_token: contract.sessionToken,
+        source: source
+    };
+}
+
+function validateSessionEnvelope(envelope, options = {}) {
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+        throw new Error('Session envelope must be a JSON object');
+    }
+
+    const triggerId = String(envelope.trigger_id || (envelope.data && envelope.data.trigger_id) || '').trim();
+    if (!triggerId) {
+        throw new Error('Session envelope is missing trigger_id');
+    }
+
+    const protocolVersion = String(envelope.protocol_version || '').trim();
+    if (protocolVersion !== IPC_PROTOCOL_VERSION) {
+        throw new Error(`Unsupported protocol version: ${protocolVersion || 'missing'}`);
+    }
+
+    const sessionToken = String(envelope.session_token || '').trim();
+    if (!sessionToken) {
+        throw new Error('Session envelope is missing session_token');
+    }
+
+    if (options.expectedTriggerId && triggerId !== options.expectedTriggerId) {
+        throw new Error(`Unexpected trigger_id ${triggerId}`);
+    }
+
+    if (options.expectedSource) {
+        const source = String(envelope.source || '').trim();
+        if (source !== options.expectedSource) {
+            throw new Error(`Unexpected session envelope source: ${source || 'missing'}`);
+        }
+    }
+
+    if (options.expectedSystem) {
+        const system = String(envelope.system || '').trim();
+        if (system !== options.expectedSystem) {
+            throw new Error(`Unexpected session envelope system: ${system || 'missing'}`);
+        }
+    }
+
+    if (options.expectedEditor) {
+        const editor = String(envelope.editor || '').trim();
+        if (editor !== options.expectedEditor) {
+            throw new Error(`Unexpected session envelope editor: ${editor || 'missing'}`);
+        }
+    }
+
+    if (options.expectedSession) {
+        const expectedSession = options.expectedSession;
+        if (expectedSession.triggerId && expectedSession.triggerId !== triggerId) {
+            throw new Error(`Session trigger mismatch for ${triggerId}`);
+        }
+        if (expectedSession.sessionToken && expectedSession.sessionToken !== sessionToken) {
+            throw new Error(`Session token mismatch for ${triggerId}`);
+        }
+        if (expectedSession.protocolVersion && expectedSession.protocolVersion !== protocolVersion) {
+            throw new Error(`Session protocol mismatch for ${triggerId}`);
+        }
+    }
+
+    if (options.requireDataKeys && (!envelope.data || typeof envelope.data !== 'object' || Array.isArray(envelope.data))) {
+        throw new Error('Session envelope data payload must be a JSON object');
+    }
+
+    if (options.requireDataKeys) {
+        for (const key of options.requireDataKeys) {
+            if (envelope.data[key] === undefined || envelope.data[key] === null || envelope.data[key] === '') {
+                throw new Error(`Session envelope data is missing required field '${key}'`);
+            }
+        }
+    }
+
+    if (envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)) {
+        if (envelope.data.trigger_id && String(envelope.data.trigger_id).trim() !== triggerId) {
+            throw new Error('Nested trigger_id does not match the session envelope');
+        }
+        if (envelope.data.protocol_version && String(envelope.data.protocol_version).trim() !== protocolVersion) {
+            throw new Error('Nested protocol_version does not match the session envelope');
+        }
+        if (envelope.data.session_token && String(envelope.data.session_token).trim() !== sessionToken) {
+            throw new Error('Nested session_token does not match the session envelope');
+        }
+    }
+
+    return {
+        ...envelope,
+        trigger_id: triggerId,
+        protocol_version: protocolVersion,
+        session_token: sessionToken
+    };
+}
+
+function getSessionAudioPath(triggerId, timestamp = Date.now()) {
+    const sessionId = getSessionId(triggerId);
+    return path.join(getSessionDir(sessionId), `review_gate_audio_${sessionId}_${timestamp}.wav`);
+}
+
+function loadRuntimeSecret() {
+    const secretPath = assertSafeRuntimePath(getRuntimeSecretPath(), { expectFile: true });
+    const runtimeSecret = fs.readFileSync(secretPath, 'utf8').trim();
+    if (!runtimeSecret) {
+        throw new Error('Missing Review Gate runtime secret');
+    }
+    return runtimeSecret;
+}
+
+function readMcpStatusHeartbeat(maxAgeMs = STATUS_HEARTBEAT_MAX_AGE_MS) {
+    const statusPath = getStatusFilePath();
+    if (!fs.existsSync(statusPath)) {
+        throw new Error('Missing MCP status heartbeat');
+    }
+
+    const statusData = readJsonFileSafely(statusPath);
+    const heartbeatTimestamp = Date.parse(String(statusData.timestamp || '').trim());
+    const serverState = String(statusData.server_state || '').trim();
+    const source = String(statusData.source || '').trim();
+    const protocolVersion = String(statusData.protocol_version || '').trim();
+    const pid = Number(statusData.pid);
+
+    if (!Number.isFinite(heartbeatTimestamp) || !serverState) {
+        throw new Error('Malformed MCP status heartbeat');
+    }
+    if (protocolVersion !== IPC_PROTOCOL_VERSION) {
+        throw new Error(`Unexpected MCP status protocol: ${protocolVersion || 'missing'}`);
+    }
+    if (source !== 'review_gate_mcp_status') {
+        throw new Error(`Unexpected MCP status source: ${source || 'missing'}`);
+    }
+    if (!Number.isInteger(pid) || pid <= 0) {
+        throw new Error('Malformed MCP status heartbeat pid');
+    }
+
+    const heartbeatAgeMs = Date.now() - heartbeatTimestamp;
+    if (heartbeatAgeMs < 0 || heartbeatAgeMs > maxAgeMs) {
+        throw new Error('Stale MCP status heartbeat');
+    }
+
+    return {
+        ...statusData,
+        pid,
+        server_state: serverState,
+        protocol_version: protocolVersion,
+        source,
+        timestamp: new Date(heartbeatTimestamp).toISOString(),
+        heartbeatAgeMs
+    };
+}
+
+function buildInitialTriggerProofPayload(triggerData) {
+    return [
+        String(triggerData.trigger_id || '').trim(),
+        String(triggerData.protocol_version || '').trim(),
+        String(triggerData.session_token || '').trim(),
+        String(triggerData.timestamp || '').trim(),
+        String(triggerData.pid || '').trim(),
+        String((triggerData.data && triggerData.data.tool) || '').trim()
+    ].join('\n');
+}
+
+function verifyInitialTrigger(triggerData, runtimeSecret) {
+    const providedSignature = String(triggerData.trigger_signature || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(providedSignature)) {
+        return false;
+    }
+
+    const expectedSignature = crypto
+        .createHmac('sha256', runtimeSecret)
+        .update(buildInitialTriggerProofPayload(triggerData))
+        .digest('hex');
+
+    return crypto.timingSafeEqual(
+        Buffer.from(providedSignature, 'hex'),
+        Buffer.from(expectedSignature, 'hex')
+    );
+}
+
+function validateInitialTriggerEnvelope(triggerData) {
+    const triggerIssuedAt = String(triggerData.trigger_issued_at || '').trim();
+    const timestamp = String(triggerData.timestamp || '').trim();
+    if (!triggerIssuedAt || triggerIssuedAt !== timestamp) {
+        throw new Error('Initial trigger timestamp mismatch');
+    }
+
+    const issuedAtMs = Date.parse(triggerIssuedAt);
+    if (!Number.isFinite(issuedAtMs)) {
+        throw new Error('Initial trigger freshness timestamp is invalid');
+    }
+
+    const triggerAgeMs = Date.now() - issuedAtMs;
+    if (triggerAgeMs < 0 || triggerAgeMs > INITIAL_TRIGGER_MAX_AGE_MS) {
+        throw new Error('Initial trigger freshness window expired');
+    }
+
+    const triggerPid = Number(triggerData.pid);
+    if (!Number.isInteger(triggerPid) || triggerPid <= 0) {
+        throw new Error('Initial trigger pid is invalid');
+    }
+
+    const toolName = String((triggerData.data && triggerData.data.tool) || '').trim();
+    if (!toolName) {
+        throw new Error('Initial trigger is missing tool name');
+    }
+
+    const statusData = readMcpStatusHeartbeat();
+    if (['shutting_down', 'stopped'].includes(statusData.server_state)) {
+        throw new Error(`Initial trigger rejected for MCP state ${statusData.server_state}`);
+    }
+    if (statusData.pid !== triggerPid) {
+        throw new Error('Initial trigger pid does not match active MCP heartbeat');
+    }
+
+    const runtimeSecret = loadRuntimeSecret();
+    if (!verifyInitialTrigger(triggerData, runtimeSecret)) {
+        throw new Error('Initial trigger signature mismatch');
+    }
+
+    return {
+        ...triggerData,
+        pid: triggerPid,
+        trigger_issued_at: triggerIssuedAt,
+        trigger_signature: String(triggerData.trigger_signature || '').trim()
+    };
+}
+
+function listPendingTriggerFiles() {
+    const triggerPattern = /^review_gate_trigger_.+\.json$/;
+    const pendingFiles = [];
+
+    try {
+        for (const sessionEntry of fs.readdirSync(getSessionsRoot(), { withFileTypes: true })) {
+            if (!sessionEntry.isDirectory()) {
+                continue;
+            }
+
+            const sessionDir = path.join(getSessionsRoot(), sessionEntry.name);
+            for (const fileName of fs.readdirSync(sessionDir)) {
+                if (!triggerPattern.test(fileName)) {
+                    continue;
+                }
+
+                const filePath = path.join(sessionDir, fileName);
+                try {
+                    if (fs.lstatSync(filePath).isFile()) {
+                        pendingFiles.push(filePath);
+                    }
+                } catch (error) {
+                    // Ignore files that disappeared between the directory read and stat call.
+                }
+            }
+        }
+    } catch (error) {
+        if (error.code !== 'ENOENT') {
+            logMessage(`Could not list pending trigger files: ${error.message}`);
+        }
+        return [];
+    }
+
+    return pendingFiles.sort((left, right) => {
+        try {
+            const leftStats = fs.statSync(left);
+            const rightStats = fs.statSync(right);
+            if (leftStats.mtimeMs !== rightStats.mtimeMs) {
+                return leftStats.mtimeMs - rightStats.mtimeMs;
+            }
+        } catch (error) {
+            return left.localeCompare(right);
+        }
+        return left.localeCompare(right);
+    });
+}
+
 let chatPanel = null;
 let reviewGateWatcher = null;
 let outputChannel = null;
 let mcpStatus = false;
 let statusCheckInterval = null;
-let currentTriggerData = null;
+let activeMcpSession = null;
+let handledTriggerIds = new Set();
+let lastStaleCleanupAt = 0;
+let managedIntervals = new Set();
+let managedTimeouts = new Set();
 let currentRecording = null;
 
+function createEmptyPopupContext() {
+    return {
+        message: null,
+        triggerId: null,
+        mcpIntegration: false,
+        specialHandling: null,
+        toolData: null,
+        sessionToken: null,
+        protocolVersion: null
+    };
+}
+
+let currentPopupContext = createEmptyPopupContext();
+
+function setManagedTimeout(callback, delay) {
+    let timeoutHandle = null;
+    timeoutHandle = setTimeout(() => {
+        managedTimeouts.delete(timeoutHandle);
+        callback();
+    }, delay);
+    managedTimeouts.add(timeoutHandle);
+    return timeoutHandle;
+}
+
+function clearManagedTimeout(timeoutHandle) {
+    if (!timeoutHandle) {
+        return;
+    }
+
+    clearTimeout(timeoutHandle);
+    managedTimeouts.delete(timeoutHandle);
+}
+
+function setManagedInterval(callback, delay) {
+    const intervalHandle = setInterval(callback, delay);
+    managedIntervals.add(intervalHandle);
+    return intervalHandle;
+}
+
+function clearManagedInterval(intervalHandle) {
+    if (!intervalHandle) {
+        return;
+    }
+
+    clearInterval(intervalHandle);
+    managedIntervals.delete(intervalHandle);
+}
+
+function clearManagedTimers() {
+    for (const timeoutHandle of managedTimeouts) {
+        clearTimeout(timeoutHandle);
+    }
+    managedTimeouts.clear();
+
+    for (const intervalHandle of managedIntervals) {
+        clearInterval(intervalHandle);
+    }
+    managedIntervals.clear();
+}
+
+function setPopupContext(nextContext = {}) {
+    currentPopupContext = {
+        message: nextContext.message || null,
+        triggerId: nextContext.triggerId || null,
+        mcpIntegration: Boolean(nextContext.mcpIntegration),
+        specialHandling: nextContext.specialHandling || null,
+        toolData: nextContext.toolData || null,
+        sessionToken: nextContext.sessionToken || null,
+        protocolVersion: nextContext.protocolVersion || null
+    };
+}
+
+function getPopupContext() {
+    if (activeMcpSession) {
+        return {
+            message: activeMcpSession.message || null,
+            triggerId: activeMcpSession.triggerId,
+            mcpIntegration: true,
+            specialHandling: activeMcpSession.specialHandling || null,
+            toolData: activeMcpSession.toolData || null,
+            sessionToken: activeMcpSession.sessionToken || null,
+            protocolVersion: activeMcpSession.protocolVersion || null
+        };
+    }
+
+    return { ...currentPopupContext };
+}
+
+function getSessionContract(triggerId) {
+    if (!triggerId) {
+        return null;
+    }
+
+    if (activeMcpSession && activeMcpSession.triggerId === triggerId) {
+        return {
+            triggerId: activeMcpSession.triggerId,
+            sessionToken: activeMcpSession.sessionToken,
+            protocolVersion: activeMcpSession.protocolVersion
+        };
+    }
+
+    return null;
+}
+
+function clearActiveMcpSession(triggerId = null) {
+    if (!activeMcpSession) {
+        return;
+    }
+
+    if (triggerId && activeMcpSession.triggerId !== triggerId) {
+        return;
+    }
+
+    activeMcpSession = null;
+    setPopupContext();
+}
+
+function resetState() {
+    clearManagedTimers();
+    chatPanel = null;
+    reviewGateWatcher = null;
+    mcpStatus = false;
+    statusCheckInterval = null;
+    activeMcpSession = null;
+    handledTriggerIds = new Set();
+    lastStaleCleanupAt = 0;
+    currentPopupContext = createEmptyPopupContext();
+
+    if (currentRecording) {
+        cancelActiveRecording('Reset runtime state');
+    }
+    currentRecording = null;
+
+    if (outputChannel && typeof outputChannel.dispose === 'function') {
+        try {
+            outputChannel.dispose();
+        } catch (error) {
+            // Ignore cleanup failures from stubbed output channels.
+        }
+    }
+    outputChannel = null;
+}
+
+function cleanupSessionDirectory(triggerId, reason = 'session cleanup') {
+    if (!triggerId) {
+        return false;
+    }
+
+    const sessionPath = getSessionPath(triggerId);
+    if (!fs.existsSync(sessionPath)) {
+        return false;
+    }
+
+    try {
+        fs.rmSync(sessionPath, { recursive: true, force: true });
+        logMessage(`${reason}: removed session directory ${path.basename(sessionPath)}`);
+        return true;
+    } catch (error) {
+        logMessage(`Failed to remove session directory ${path.basename(sessionPath)}: ${error.message}`);
+        return false;
+    }
+}
+
+function getSessionLastActivity(sessionPath) {
+    let latestMtime = 0;
+
+    try {
+        const sessionStats = fs.statSync(sessionPath);
+        latestMtime = sessionStats.mtimeMs;
+    } catch (error) {
+        return latestMtime;
+    }
+
+    for (const entryName of fs.readdirSync(sessionPath)) {
+        const entryPath = path.join(sessionPath, entryName);
+        try {
+            latestMtime = Math.max(latestMtime, fs.statSync(entryPath).mtimeMs);
+        } catch (error) {
+            // Ignore files that disappeared during the sweep.
+        }
+    }
+
+    return latestMtime;
+}
+
+function removeSessionFile(filePath, reason = 'session file cleanup') {
+    try {
+        fs.lstatSync(filePath);
+        fs.rmSync(filePath, { force: true });
+        if (!reason.includes('Removed invalid runtime path')) {
+            logMessage(`${reason}: ${path.basename(filePath)}`);
+        }
+    } catch (error) {
+        if (error.code !== 'ENOENT') {
+            logMessage(`Failed to remove ${path.basename(filePath)}: ${error.message}`);
+        }
+    }
+}
+
+function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function generateWebviewNonce() {
+    return crypto.randomBytes(18).toString('base64').replace(/[^A-Za-z0-9]/g, '');
+}
+
+function serializeForWebview(value) {
+    return JSON.stringify(value)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
+function resolveSpeechTriggerId(triggerId = null) {
+    const popupContext = getPopupContext();
+    if (activeMcpSession && activeMcpSession.triggerId) {
+        return activeMcpSession.triggerId;
+    }
+
+    if (triggerId) {
+        return triggerId;
+    }
+
+    if (popupContext.triggerId) {
+        return popupContext.triggerId;
+    }
+
+    const manualTriggerId = `manual_${Date.now()}`;
+    setPopupContext({
+        ...popupContext,
+        triggerId: manualTriggerId
+    });
+    return manualTriggerId;
+}
+
+function isSpeechSessionCurrent(triggerId) {
+    if (!triggerId) {
+        return false;
+    }
+
+    const popupContext = getPopupContext();
+    if (activeMcpSession && activeMcpSession.triggerId) {
+        return activeMcpSession.triggerId === triggerId;
+    }
+
+    return popupContext.triggerId === triggerId;
+}
+
+function removeSessionAudioFiles(triggerId, reason = 'session audio cleanup') {
+    if (!triggerId) {
+        return 0;
+    }
+
+    const sessionId = getSessionId(triggerId);
+    const sessionDir = getSessionPath(sessionId);
+    const audioPattern = new RegExp(`^review_gate_audio_${escapeRegExp(sessionId)}_.+\\.wav$`);
+    let removedCount = 0;
+
+    try {
+        for (const fileName of fs.readdirSync(sessionDir)) {
+            if (!audioPattern.test(fileName)) {
+                continue;
+            }
+
+            const filePath = path.join(sessionDir, fileName);
+            try {
+                fs.unlinkSync(filePath);
+                removedCount += 1;
+                logMessage(`${reason}: ${filePath}`);
+            } catch (error) {
+                if (error.code !== 'ENOENT') {
+                    logMessage(`Failed to remove audio file ${filePath}: ${error.message}`);
+                }
+            }
+        }
+    } catch (error) {
+        if (error.code !== 'ENOENT') {
+            logMessage(`Failed to scan for session audio files: ${error.message}`);
+        }
+    }
+
+    return removedCount;
+}
+
+function cleanupSessionSpeechArtifacts(triggerId, reason = 'session speech cleanup', options = {}) {
+    if (!triggerId) {
+        return 0;
+    }
+
+    removeSessionFile(getExistingSessionFilePath('speechTrigger', triggerId), `${reason}: removed speech trigger`);
+    removeSessionFile(getExistingSessionFilePath('speechResponse', triggerId), `${reason}: removed speech response`);
+
+    if (options.removeAudioFiles) {
+        return removeSessionAudioFiles(triggerId, `${reason}: removed audio file`);
+    }
+
+    return 0;
+}
+
+function cancelActiveRecording(reason, triggerId = null) {
+    if (!currentRecording) {
+        return false;
+    }
+
+    if (triggerId && currentRecording.triggerId !== triggerId) {
+        return false;
+    }
+
+    const recording = currentRecording;
+    currentRecording = null;
+
+    if (recording.finalizeTimer) {
+        clearManagedTimeout(recording.finalizeTimer);
+    }
+
+    if (recording.forceKillTimer) {
+        clearManagedTimeout(recording.forceKillTimer);
+    }
+
+    try {
+        if (recording.pid) {
+            recording.kill('SIGKILL');
+        }
+    } catch (error) {
+        logMessage(`Could not terminate recording process ${recording.pid}: ${error.message}`);
+    }
+
+    if (recording.audioFile) {
+        try {
+            if (fs.existsSync(recording.audioFile)) {
+                fs.unlinkSync(recording.audioFile);
+                logMessage(`${reason}: removed recording file ${recording.audioFile}`);
+            }
+        } catch (error) {
+            logMessage(`Failed to remove recording file ${recording.audioFile}: ${error.message}`);
+        }
+    }
+
+    logMessage(`${reason}: cancelled active recording for trigger ${recording.triggerId || 'unknown'}`);
+    return true;
+}
+
+function cleanupStaleSessionFiles(maxAgeMs = SESSION_STALE_MAX_AGE_MS) {
+    const now = Date.now();
+    let removedCount = 0;
+    const activeSessionIds = new Set();
+
+    if (activeMcpSession && activeMcpSession.triggerId) {
+        activeSessionIds.add(getSessionId(activeMcpSession.triggerId));
+    }
+    if (currentPopupContext.triggerId && chatPanel) {
+        activeSessionIds.add(getSessionId(currentPopupContext.triggerId));
+    }
+    if (currentRecording && currentRecording.triggerId) {
+        activeSessionIds.add(getSessionId(currentRecording.triggerId));
+    }
+
+    try {
+        for (const sessionEntry of fs.readdirSync(getSessionsRoot(), { withFileTypes: true })) {
+            if (!sessionEntry.isDirectory()) {
+                continue;
+            }
+
+            const sessionId = sessionEntry.name;
+            if (activeSessionIds.has(sessionId)) {
+                continue;
+            }
+
+            const sessionPath = path.join(getSessionsRoot(), sessionId);
+
+            try {
+                const latestMtime = getSessionLastActivity(sessionPath);
+                if (!latestMtime || now - latestMtime <= maxAgeMs) {
+                    continue;
+                }
+
+                if (cleanupSessionDirectory(sessionId, 'Removed stale session cleanup')) {
+                    removedCount += 1;
+                }
+            } catch (error) {
+                if (error.code !== 'ENOENT') {
+                    logMessage(`Failed stale cleanup for ${sessionPath}: ${error.message}`);
+                }
+            }
+        }
+    } catch (error) {
+        if (error.code !== 'ENOENT') {
+            logMessage(`Failed to scan session runtime directory for stale cleanup: ${error.message}`);
+        }
+    }
+
+    return removedCount;
+}
+
+function maybeCleanupStaleSessionFiles(maxAgeMs = SESSION_STALE_MAX_AGE_MS) {
+    const now = Date.now();
+    if (now - lastStaleCleanupAt < STALE_CLEANUP_INTERVAL_MS) {
+        return 0;
+    }
+
+    lastStaleCleanupAt = now;
+    return cleanupStaleSessionFiles(maxAgeMs);
+}
+
+function writeSessionResult(triggerId, status, payload = {}, sessionContract = null) {
+    if (!triggerId) {
+        logMessage(`Cannot write session result without trigger ID (status: ${status})`);
+        return false;
+    }
+
+    const eventType = payload.eventType || (
+        status === 'busy'
+            ? 'SESSION_BUSY'
+            : status === 'cancelled'
+                ? 'SESSION_CANCELLED'
+                : 'SESSION_RESULT'
+    );
+    const responseFile = getSessionFilePath('response', triggerId);
+
+    try {
+        const responseData = {
+            timestamp: new Date().toISOString(),
+            ...buildSessionEnvelope(triggerId, sessionContract),
+            status: status,
+            event_type: eventType,
+            message: payload.message || '',
+            user_input: payload.userInput || '',
+            response: payload.userInput || '',
+            attachments: payload.attachments || [],
+            owner_trigger_id: payload.ownerTriggerId || null,
+            owner_message_present: Boolean(payload.ownerMessage),
+            tool_type: payload.toolType || null,
+            source: 'review_gate_extension',
+            popup_active: Boolean(activeMcpSession && activeMcpSession.triggerId === triggerId)
+        };
+        writeJsonAtomically(responseFile, responseData);
+        logMessage(`Session result written (${status}): ${path.basename(responseFile)}`);
+        return true;
+    } catch (error) {
+        logMessage(`Failed to write session result ${path.basename(responseFile)}: ${error.message}`);
+        return false;
+    }
+}
+
+function writeSessionResponse(triggerId, inputText, attachments = [], eventType = 'MCP_RESPONSE', sessionContract = null) {
+    if (!triggerId) {
+        logMessage('Cannot write MCP response without trigger ID');
+        return false;
+    }
+
+    const responseFile = getSessionFilePath('response', triggerId);
+
+    try {
+        const responseData = {
+            timestamp: new Date().toISOString(),
+            ...buildSessionEnvelope(triggerId, sessionContract),
+            user_input: inputText,
+            response: inputText,
+            message: inputText,
+            attachments: attachments,
+            event_type: eventType,
+            source: 'review_gate_extension'
+        };
+        writeJsonAtomically(responseFile, responseData);
+        logMessage(`MCP response written: ${path.basename(responseFile)}`);
+        return true;
+    } catch (error) {
+        logMessage(`Failed to write response file ${path.basename(responseFile)}: ${error.message}`);
+        return false;
+    }
+}
+
+function postPopupPrompt(message, sessionContext) {
+    if (!chatPanel || !message || message.includes('I have completed')) {
+        return;
+    }
+
+    chatPanel.webview.postMessage({
+        command: 'addMessage',
+        text: message,
+        type: 'system',
+        plain: true,
+        toolData: sessionContext.toolData || null,
+        mcpIntegration: sessionContext.mcpIntegration,
+        triggerId: sessionContext.triggerId,
+        specialHandling: sessionContext.specialHandling || null
+    });
+}
+
 function activate(context) {
-    console.log('Review Gate V2 extension is now active in Cursor for MCP integration!');
-    
     // Create output channel for logging
     outputChannel = vscode.window.createOutputChannel('Review Gate V2 ゲート');
     context.subscriptions.push(outputChannel);
     
-    // Silent activation - only log to console, not output channel
-    console.log('Review Gate V2 extension activated for Cursor MCP integration by Lakshman Turlapati');
+    logMessage('Review Gate V2 extension activated for Cursor MCP integration');
 
     // Register command to open Review Gate manually
     let disposable = vscode.commands.registerCommand('reviewGate.openChat', () => {
@@ -62,56 +1053,30 @@ function logMessage(message) {
     }
 }
 
-function logUserInput(inputText, eventType = 'MESSAGE', triggerId = null, attachments = []) {
+function logUserInput(inputText, eventType = 'MESSAGE', triggerId = null, attachments = [], metadata = {}) {
     const timestamp = new Date().toISOString();
-    const logMsg = `[${timestamp}] ${eventType}: ${inputText}`;
-    console.log(`REVIEW GATE USER INPUT: ${inputText}`);
+    const attachmentCount = Array.isArray(attachments) ? attachments.length : 0;
+    const charCount = Number.isFinite(Number(metadata.charCount))
+        ? Math.max(0, Math.floor(Number(metadata.charCount)))
+        : (typeof inputText === 'string' ? inputText.length : 0);
+    const sessionLabel = triggerId ? `trigger=${triggerId}` : 'trigger=manual';
+    const detailParts = [];
+
+    for (const [label, value] of [
+        ['files', metadata.fileCount],
+        ['images', metadata.imageCount],
+        ['items', metadata.itemCount]
+    ]) {
+        const parsedValue = Number(value);
+        if (Number.isFinite(parsedValue) && parsedValue >= 0) {
+            detailParts.push(`${label}=${Math.floor(parsedValue)}`);
+        }
+    }
+
+    const logMsg = `[${timestamp}] ${eventType} ${sessionLabel} chars=${charCount} attachments=${attachmentCount}${detailParts.length ? ` ${detailParts.join(' ')}` : ''}`;
     
     if (outputChannel) {
         outputChannel.appendLine(logMsg);
-    }
-    
-    // Write to file for external monitoring
-    try {
-        const logFile = getTempPath('review_gate_user_inputs.log');
-        fs.appendFileSync(logFile, `${logMsg}\n`);
-        
-        // Write response file for MCP server integration if we have a trigger ID
-        if (triggerId && eventType === 'MCP_RESPONSE') {
-            // Write multiple response file patterns for better compatibility
-            const responsePatterns = [
-                getTempPath(`review_gate_response_${triggerId}.json`),
-                getTempPath('review_gate_response.json'),  // Fallback generic response
-                getTempPath(`mcp_response_${triggerId}.json`),  // Alternative pattern
-                getTempPath('mcp_response.json')  // Generic MCP response
-            ];
-            
-            const responseData = {
-                timestamp: timestamp,
-                trigger_id: triggerId,
-                user_input: inputText,
-                response: inputText,  // Also provide as 'response' field
-                message: inputText,   // Also provide as 'message' field
-                attachments: attachments,  // Include image attachments
-                event_type: eventType,
-                source: 'review_gate_extension'
-            };
-            
-            const responseJson = JSON.stringify(responseData, null, 2);
-            
-            // Write to all response file patterns
-            responsePatterns.forEach(responseFile => {
-                try {
-                    fs.writeFileSync(responseFile, responseJson);
-                    logMessage(`MCP response written: ${responseFile}`);
-                } catch (writeError) {
-                    logMessage(`Failed to write response file ${responseFile}: ${writeError.message}`);
-                }
-            });
-        }
-        
-    } catch (error) {
-        logMessage(`Could not write to Review Gate log file: ${error.message}`);
     }
 }
 
@@ -119,7 +1084,7 @@ function startMcpStatusMonitoring(context) {
     // Silent start - no logging to avoid focus stealing
     
     // Check MCP status every 2 seconds
-    statusCheckInterval = setInterval(() => {
+    statusCheckInterval = setManagedInterval(() => {
         checkMcpStatus();
     }, 2000);
     
@@ -130,7 +1095,8 @@ function startMcpStatusMonitoring(context) {
     context.subscriptions.push({
         dispose: () => {
             if (statusCheckInterval) {
-                clearInterval(statusCheckInterval);
+                clearManagedInterval(statusCheckInterval);
+                statusCheckInterval = null;
             }
         }
     });
@@ -138,28 +1104,23 @@ function startMcpStatusMonitoring(context) {
 
 function checkMcpStatus() {
     try {
-        // Check if MCP server log exists and is recent
-        const mcpLogPath = getTempPath('review_gate_v2.log');
-        if (fs.existsSync(mcpLogPath)) {
-            const stats = fs.statSync(mcpLogPath);
-            const now = Date.now();
-            const fileAge = now - stats.mtime.getTime();
-            
-            // Consider MCP active if log file was modified within last 30 seconds
-            const wasActive = mcpStatus;
-            mcpStatus = fileAge < 30000;
-            
-            if (wasActive !== mcpStatus) {
-                // Silent status change - only update UI
-                updateChatPanelStatus();
-            }
-        } else {
+        const statusPath = getStatusFilePath();
+        if (!fs.existsSync(statusPath)) {
             if (mcpStatus) {
                 mcpStatus = false;
                 updateChatPanelStatus();
             }
+            return;
+        }
+
+        const statusData = readMcpStatusHeartbeat();
+        const nextStatus = !['shutting_down', 'stopped'].includes(statusData.server_state);
+        if (nextStatus !== mcpStatus) {
+            mcpStatus = nextStatus;
+            updateChatPanelStatus();
         }
     } catch (error) {
+        logMessage(`MCP status check failed: ${error.message}`);
         if (mcpStatus) {
             mcpStatus = false;
             updateChatPanelStatus();
@@ -171,31 +1132,21 @@ function updateChatPanelStatus() {
     if (chatPanel) {
         chatPanel.webview.postMessage({
             command: 'updateMcpStatus',
-            active: mcpStatus
+            active: activeMcpSession ? true : mcpStatus
         });
     }
 }
 
 function startReviewGateIntegration(context) {
     // Silent integration start
-    
-    // Watch for Review Gate trigger file
-    const triggerFilePath = getTempPath('review_gate_trigger.json');
-    
-    // Check for existing trigger file first
-    checkTriggerFile(context, triggerFilePath);
-    
+
+    cleanupStaleSessionFiles();
+    processPendingTriggers(context);
+
     // Use a more robust polling approach instead of fs.watchFile
     // fs.watchFile can miss rapid file creation/deletion cycles
-    const pollInterval = setInterval(() => {
-        // Check main trigger file
-        checkTriggerFile(context, triggerFilePath);
-        
-        // Check backup trigger files
-        for (let i = 0; i < 3; i++) {
-            const backupTriggerPath = getTempPath(`review_gate_trigger_${i}.json`);
-            checkTriggerFile(context, backupTriggerPath);
-        }
+    const pollInterval = setManagedInterval(() => {
+        processPendingTriggers(context);
     }, 250); // Check every 250ms for better performance
     
     // Store the interval for cleanup
@@ -205,59 +1156,111 @@ function startReviewGateIntegration(context) {
     context.subscriptions.push({
         dispose: () => {
             if (pollInterval) {
-                clearInterval(pollInterval);
+                clearManagedInterval(pollInterval);
+                reviewGateWatcher = null;
             }
         }
     });
     
     // Immediate check on startup
-    setTimeout(() => {
-        checkTriggerFile(context, triggerFilePath);
+    setManagedTimeout(() => {
+        processPendingTriggers(context);
     }, 100);
     
     // Show notification that we're ready
     vscode.window.showInformationMessage('Review Gate V2 MCP integration ready! Extension is monitoring for Cursor Agent tool calls...');
 }
 
-function checkTriggerFile(context, filePath) {
-    try {
-        if (fs.existsSync(filePath)) {
-            const data = fs.readFileSync(filePath, 'utf8');
-            const triggerData = JSON.parse(data);
-            
-            // Check if this is for Cursor and Review Gate
-            if (triggerData.editor && triggerData.editor !== 'cursor') {
-                return;
-            }
-            
-            if (triggerData.system && triggerData.system !== 'review-gate-v2') {
-                return;
-            }
-            
-            // Only log essential trigger info
-            console.log(`Review Gate triggered: ${triggerData.data.tool}`);
-            
-            // Store current trigger data for response handling
-            currentTriggerData = triggerData.data;
-            
-            handleReviewGateToolCall(context, triggerData.data);
-            
-            // Clean up trigger file immediately
-            try {
-                fs.unlinkSync(filePath);
-            } catch (cleanupError) {
-                // Silent cleanup error - only console log
-                console.log(`Could not clean trigger file: ${cleanupError.message}`);
-            }
-        }
-    } catch (error) {
-        if (error.code !== 'ENOENT') { // Don't log file not found errors
-            console.log(`Error reading trigger file: ${error.message}`);
+function processPendingTriggers(context) {
+    maybeCleanupStaleSessionFiles();
+
+    const pendingTriggers = listPendingTriggerFiles();
+    for (const filePath of pendingTriggers) {
+        if (processTriggerFile(context, filePath)) {
+            break;
         }
     }
 }
 
-function handleReviewGateToolCall(context, toolData) {
+function processTriggerFile(context, filePath) {
+    try {
+        if (!fs.existsSync(filePath)) {
+            return false;
+        }
+
+        const triggerData = validateSessionEnvelope(readJsonFileSafely(filePath), {
+            expectedSource: 'review_gate_mcp',
+            expectedSystem: 'review-gate-v2',
+            expectedEditor: 'cursor',
+            requireDataKeys: ['trigger_id', 'tool']
+        });
+        const expectedTriggerPath = path.resolve(getExistingSessionFilePath('trigger', triggerData.trigger_id));
+        if (path.resolve(filePath) !== expectedTriggerPath) {
+            removeSessionFile(filePath, 'Removed invalid runtime path trigger file');
+            return false;
+        }
+
+        if (handledTriggerIds.has(triggerData.trigger_id)) {
+            removeSessionFile(filePath, 'Removed already-handled trigger file');
+            return false;
+        }
+
+        let validatedTriggerData;
+        try {
+            validatedTriggerData = validateInitialTriggerEnvelope(triggerData);
+        } catch (validationError) {
+            logMessage(`Rejected trigger=${triggerData.trigger_id} reason=invalid_trigger_proof`);
+            removeSessionFile(filePath, 'Rejected unauthenticated trigger file');
+            return false;
+        }
+
+        if (activeMcpSession && activeMcpSession.triggerId !== validatedTriggerData.trigger_id) {
+            const busyMessage = `Review Gate popup is already handling trigger ${activeMcpSession.triggerId}`;
+            const triggerContract = {
+                triggerId: validatedTriggerData.trigger_id,
+                sessionToken: validatedTriggerData.session_token,
+                protocolVersion: validatedTriggerData.protocol_version
+            };
+
+            sendExtensionAcknowledgement(validatedTriggerData.trigger_id, validatedTriggerData.data.tool, {
+                acknowledged: false,
+                status: 'busy',
+                message: busyMessage,
+                ownerTriggerId: activeMcpSession.triggerId
+            }, triggerContract);
+            writeSessionResult(validatedTriggerData.trigger_id, 'busy', {
+                eventType: 'SESSION_BUSY',
+                message: busyMessage,
+                ownerTriggerId: activeMcpSession.triggerId,
+                ownerMessage: activeMcpSession.message || null,
+                toolType: validatedTriggerData.data.tool
+            }, triggerContract);
+
+            handledTriggerIds.add(validatedTriggerData.trigger_id);
+            removeSessionFile(filePath, 'Rejected busy trigger file');
+            return true;
+        }
+
+        logMessage(`Review Gate triggered tool=${validatedTriggerData.data.tool} trigger=${validatedTriggerData.trigger_id}`);
+
+        handleReviewGateToolCall(context, validatedTriggerData.data, {
+            triggerId: validatedTriggerData.trigger_id,
+            sessionToken: validatedTriggerData.session_token,
+            protocolVersion: validatedTriggerData.protocol_version
+        });
+        handledTriggerIds.add(validatedTriggerData.trigger_id);
+        removeSessionFile(filePath, 'Consumed trigger file');
+        return true;
+    } catch (error) {
+        if (error.code !== 'ENOENT') { // Don't log file not found errors
+            logMessage(`Error reading trigger file: ${error.message}`);
+            removeSessionFile(filePath, 'Removed unreadable trigger file');
+        }
+        return false;
+    }
+}
+
+function handleReviewGateToolCall(context, toolData, sessionContract) {
     // Silent tool call processing
     
     let popupOptions = {};
@@ -345,7 +1348,9 @@ function handleReviewGateToolCall(context, toolData) {
     
     // Add trigger ID to popup options
     popupOptions.triggerId = toolData.trigger_id;
-    console.log(`🔍 DEBUG: Setting popup triggerId to: ${toolData.trigger_id}`);
+    popupOptions.sessionToken = sessionContract ? sessionContract.sessionToken : null;
+    popupOptions.protocolVersion = sessionContract ? sessionContract.protocolVersion : null;
+    logMessage(`Opening Review Gate popup for trigger=${toolData.trigger_id}`);
     
     // Force consistent title regardless of tool call
     popupOptions.title = "Review Gate";
@@ -354,32 +1359,36 @@ function handleReviewGateToolCall(context, toolData) {
     openReviewGatePopup(context, popupOptions);
     
     // FIXED: Send acknowledgement to MCP server that popup was activated
-    sendExtensionAcknowledgement(toolData.trigger_id, toolData.tool);
+    sendExtensionAcknowledgement(toolData.trigger_id, toolData.tool, {}, sessionContract);
     
     // Show appropriate notification
     const toolDisplayName = toolData.tool.replace('_', ' ').toUpperCase();
     vscode.window.showInformationMessage(`Cursor Agent triggered "${toolDisplayName}" - Review Gate popup opened for your input!`);
 }
 
-function sendExtensionAcknowledgement(triggerId, toolType) {
+function sendExtensionAcknowledgement(triggerId, toolType, options = {}, sessionContract = null) {
     try {
         const timestamp = new Date().toISOString();
+        const acknowledged = options.acknowledged !== undefined ? Boolean(options.acknowledged) : true;
         const ackData = {
-            acknowledged: true,
+            ...buildSessionEnvelope(triggerId, sessionContract),
+            acknowledged: acknowledged,
+            status: options.status || (acknowledged ? 'acknowledged' : 'error'),
             timestamp: timestamp,
-            trigger_id: triggerId,
             tool_type: toolType,
             extension: 'review-gate-v2',
-            popup_activated: true
+            popup_activated: acknowledged,
+            message: options.message || null,
+            owner_trigger_id: options.ownerTriggerId || null
         };
         
-        const ackFile = getTempPath(`review_gate_ack_${triggerId}.json`);
-        fs.writeFileSync(ackFile, JSON.stringify(ackData, null, 2));
+        const ackFile = getSessionFilePath('ack', triggerId);
+        writeJsonAtomically(ackFile, ackData);
         
         // Silent acknowledgement 
         
     } catch (error) {
-        console.log(`Could not send extension acknowledgement: ${error.message}`);
+        logMessage(`Could not send extension acknowledgement: ${error.message}`);
     }
 }
 
@@ -391,17 +1400,33 @@ function openReviewGatePopup(context, options = {}) {
         toolData = null,
         mcpIntegration = false,
         triggerId = null,
-        specialHandling = null
+        specialHandling = null,
+        sessionToken = null,
+        protocolVersion = null
     } = options;
-    
-    // Store trigger ID in current trigger data for use in message handlers
-    console.log(`🔍 DEBUG: openReviewGatePopup triggerId: ${triggerId}`);
-    console.log(`🔍 DEBUG: openReviewGatePopup toolData:`, toolData);
-    if (triggerId) {
-        currentTriggerData = { ...toolData, trigger_id: triggerId };
-        console.log(`🔍 DEBUG: Set currentTriggerData:`, currentTriggerData);
-    } else {
-        console.log(`🔍 DEBUG: No triggerId provided, currentTriggerData not updated`);
+
+    const nextPopupContext = {
+        message: message,
+        triggerId: triggerId,
+        mcpIntegration: mcpIntegration,
+        specialHandling: specialHandling,
+        toolData: toolData,
+        sessionToken: sessionToken,
+        protocolVersion: protocolVersion
+    };
+
+    if (mcpIntegration && triggerId) {
+        activeMcpSession = {
+            triggerId: triggerId,
+            sessionToken: sessionToken,
+            protocolVersion: protocolVersion,
+            message: message,
+            specialHandling: specialHandling,
+            toolData: toolData
+        };
+        setPopupContext(nextPopupContext);
+    } else if (!activeMcpSession) {
+        setPopupContext(nextPopupContext);
     }
 
     // Silent popup opening
@@ -410,29 +1435,31 @@ function openReviewGatePopup(context, options = {}) {
         chatPanel.reveal(vscode.ViewColumn.One);
         // Always use consistent title
         chatPanel.title = "Review Gate";
-        
-        // Set MCP status to active when revealing panel for new input
-        if (mcpIntegration) {
-            setTimeout(() => {
-                chatPanel.webview.postMessage({
-                    command: 'updateMcpStatus',
-                    active: true
-                });
-            }, 100);
-        }
-        
-        // Don't send redundant messages to existing panels
-        // The initial ready handler will show the message if needed
-        
-        // Auto-focus if requested
+
+        setManagedTimeout(() => {
+            if (!chatPanel) {
+                return;
+            }
+
+            const popupContext = getPopupContext();
+            chatPanel.webview.postMessage({
+                command: 'updateMcpStatus',
+                active: popupContext.mcpIntegration ? true : mcpStatus
+            });
+
+            if (mcpIntegration || !activeMcpSession) {
+                postPopupPrompt(message, popupContext);
+            }
+        }, 100);
+
         if (autoFocus) {
-            setTimeout(() => {
+            setManagedTimeout(() => {
                 chatPanel.webview.postMessage({
                     command: 'focus'
                 });
             }, 200);
         }
-        
+
         return;
     }
 
@@ -443,30 +1470,54 @@ function openReviewGatePopup(context, options = {}) {
         vscode.ViewColumn.One,
         {
             enableScripts: true,
-            retainContextWhenHidden: true
+            retainContextWhenHidden: true,
+            localResourceRoots: [context.extensionUri]
         }
     );
 
     // Set the HTML content
-    chatPanel.webview.html = getReviewGateHTML(title, mcpIntegration);
+    const scriptNonce = generateWebviewNonce();
+    chatPanel.webview.html = getReviewGateHTML({
+        title: title,
+        mcpIntegration: mcpIntegration,
+        cspSource: chatPanel.webview.cspSource,
+        nonce: scriptNonce
+    });
 
     // Handle messages from webview
     chatPanel.webview.onDidReceiveMessage(
         webviewMessage => {
-            // Get trigger ID from current trigger data or passed options
-            const currentTriggerId = (currentTriggerData && currentTriggerData.trigger_id) || triggerId;
-            console.log(`🔍 DEBUG: Speech command - currentTriggerData:`, currentTriggerData);
-            console.log(`🔍 DEBUG: Speech command - triggerId:`, triggerId);
-            console.log(`🔍 DEBUG: Speech command - currentTriggerId:`, currentTriggerId);
+            const popupContext = getPopupContext();
+            const currentTriggerId = popupContext.triggerId;
+            const currentMcpIntegration = popupContext.mcpIntegration;
+            const currentSpecialHandling = popupContext.specialHandling;
             
             switch (webviewMessage.command) {
                 case 'send':
-                    
-                    // Log the user input and write response file for MCP integration
-                    const eventType = mcpIntegration ? 'MCP_RESPONSE' : 'REVIEW_SUBMITTED';
-                    logUserInput(webviewMessage.text, eventType, currentTriggerId, webviewMessage.attachments || []);
-                    
-                    handleReviewMessage(webviewMessage.text, webviewMessage.attachments, currentTriggerId, mcpIntegration, specialHandling);
+                    const attachments = webviewMessage.attachments || [];
+                    const eventType = currentMcpIntegration ? 'MCP_RESPONSE' : 'REVIEW_SUBMITTED';
+                    logUserInput(webviewMessage.text, eventType, currentTriggerId, attachments);
+                    let responseWritten = true;
+
+                    if (currentMcpIntegration && currentTriggerId) {
+                        responseWritten = writeSessionResponse(currentTriggerId, webviewMessage.text, attachments, eventType);
+                    }
+
+                    handleReviewMessage(webviewMessage.text, attachments, currentTriggerId, currentMcpIntegration, currentSpecialHandling);
+
+                    if (currentTriggerId) {
+                        cancelActiveRecording('Review Gate response submitted', currentTriggerId);
+                        cleanupSessionSpeechArtifacts(currentTriggerId, 'Submitted session cleanup', {
+                            removeAudioFiles: true
+                        });
+                        if (!currentMcpIntegration) {
+                            cleanupSessionDirectory(currentTriggerId, 'Submitted manual session cleanup');
+                        }
+                    }
+
+                    if (currentMcpIntegration && currentTriggerId && responseWritten) {
+                        clearActiveMcpSession(currentTriggerId);
+                    }
                     break;
                 case 'attach':
                     logUserInput('User clicked attachment button', 'ATTACHMENT_CLICK', currentTriggerId);
@@ -477,13 +1528,13 @@ function openReviewGatePopup(context, options = {}) {
                     handleImageUpload(currentTriggerId);
                     break;
                 case 'logPastedImage':
-                    logUserInput(`Image pasted from clipboard: ${webviewMessage.fileName} (${webviewMessage.size} bytes, ${webviewMessage.mimeType})`, 'IMAGE_PASTED', currentTriggerId);
+                    logUserInput('', 'IMAGE_PASTED', currentTriggerId, [], { imageCount: 1 });
                     break;
                 case 'logDragDropImage':
-                    logUserInput(`Image dropped from drag and drop: ${webviewMessage.fileName} (${webviewMessage.size} bytes, ${webviewMessage.mimeType})`, 'IMAGE_DROPPED', currentTriggerId);
+                    logUserInput('', 'IMAGE_DROPPED', currentTriggerId, [], { imageCount: 1 });
                     break;
                 case 'logImageRemoved':
-                    logUserInput(`Image removed: ${webviewMessage.imageId}`, 'IMAGE_REMOVED', currentTriggerId);
+                    logUserInput('', 'IMAGE_REMOVED', currentTriggerId, [], { imageCount: 1 });
                     break;
                 case 'startRecording':
                     logUserInput('User started speech recording', 'SPEECH_START', currentTriggerId);
@@ -497,26 +1548,12 @@ function openReviewGatePopup(context, options = {}) {
                     vscode.window.showErrorMessage(webviewMessage.message);
                     break;
                 case 'ready':
-                    // Send initial MCP status
-                    // For MCP integrations, show as active when waiting for input
+                    const readyContext = getPopupContext();
                     chatPanel.webview.postMessage({
                         command: 'updateMcpStatus',
-                        active: mcpIntegration ? true : mcpStatus
+                        active: readyContext.mcpIntegration ? true : mcpStatus
                     });
-                    // Only send welcome message for manual opens, not MCP tool calls
-                    // This prevents duplicate messages from repeated tool calls
-                    if (message && !mcpIntegration && !message.includes("I have completed")) {
-                        chatPanel.webview.postMessage({
-                            command: 'addMessage',
-                            text: message,
-                            type: 'system',
-                            plain: true,
-                            toolData: toolData,
-                            mcpIntegration: mcpIntegration,
-                            triggerId: triggerId,
-                            specialHandling: specialHandling
-                        });
-                    }
+                    postPopupPrompt(readyContext.message, readyContext);
                     break;
             }
         },
@@ -527,8 +1564,32 @@ function openReviewGatePopup(context, options = {}) {
     // Clean up when panel is closed
     chatPanel.onDidDispose(
         () => {
+            const closingSession = activeMcpSession ? { ...activeMcpSession } : null;
+            const closingTriggerId = closingSession ? closingSession.triggerId : currentPopupContext.triggerId;
             chatPanel = null;
-            currentTriggerData = null;
+
+            if (closingSession) {
+                writeSessionResult(closingSession.triggerId, 'cancelled', {
+                    eventType: 'SESSION_CANCELLED',
+                    message: 'Review Gate popup was closed before a response was submitted.',
+                    ownerTriggerId: closingSession.triggerId,
+                    ownerMessage: closingSession.message || null,
+                    toolType: closingSession.toolData ? closingSession.toolData.tool : null
+                });
+            }
+
+            cancelActiveRecording('Popup disposed', closingTriggerId || null);
+            if (closingTriggerId) {
+                cleanupSessionSpeechArtifacts(closingTriggerId, 'Disposed session cleanup', {
+                    removeAudioFiles: true
+                });
+                if (!closingSession) {
+                    cleanupSessionDirectory(closingTriggerId, 'Disposed manual session cleanup');
+                }
+            }
+
+            activeMcpSession = null;
+            setPopupContext();
         },
         null,
         context.subscriptions
@@ -536,7 +1597,7 @@ function openReviewGatePopup(context, options = {}) {
 
     // Auto-focus if requested
     if (autoFocus) {
-        setTimeout(() => {
+        setManagedTimeout(() => {
             chatPanel.webview.postMessage({
                 command: 'focus'
             });
@@ -544,14 +1605,43 @@ function openReviewGatePopup(context, options = {}) {
     }
 }
 
-function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
+function getReviewGateHTML(options = {}) {
+    const {
+        title = 'Review Gate',
+        mcpIntegration = false,
+        cspSource = '',
+        nonce = ''
+    } = options;
+    const popupConfig = serializeForWebview({
+        title: String(title || 'Review Gate'),
+        mcpIntegration: Boolean(mcpIntegration),
+        placeholders: {
+            defaultBase: 'Type your review or feedback',
+            mcpBase: 'Cursor Agent is waiting for your response',
+            inactive: 'MCP server is not active. Please start the server to enable input.',
+            processing: 'Processing speech... Please wait',
+            speechFailed: 'Speech failed - try again',
+            noSpeech: 'No speech detected - try again'
+        },
+        titles: {
+            attach: 'Upload image',
+            mic: 'Click to speak',
+            micReady: 'Click to speak (SoX recording)',
+            recording: 'Recording... Click to stop',
+            processing: 'Processing speech...',
+            removeImage: 'Remove image',
+            send: `Send ${mcpIntegration ? 'response to Agent' : 'review'}`
+        }
+    });
+    const contentSecurityPolicy = `default-src 'none'; img-src ${cspSource} data:; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy}">
+    <title>Review Gate</title>
     <style>
         body {
             font-family: var(--vscode-font-family);
@@ -739,38 +1829,9 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             position: relative;
         }
         
-        .mic-icon {
-            position: absolute;
-            left: 16px;
-            top: 50%;
-            transform: translateY(-50%);
-            color: var(--vscode-input-placeholderForeground);
-            font-size: 14px;
-            pointer-events: none;
-            opacity: 0.7;
-            transition: all 0.2s ease;
-        }
-        
-        .mic-icon.active {
-            color: #ff6b35;
-            opacity: 1;
-            pointer-events: auto;
-            cursor: pointer;
-        }
-        
-        .mic-icon.recording {
-            color: #ff3333;
-            animation: pulse 1.5s infinite;
-        }
-        
-        .mic-icon.processing {
-            color: #ff6b35;
-            animation: spin 1s linear infinite;
-        }
-        
         @keyframes spin {
-            0% { transform: translateY(-50%) rotate(0deg); }
-            100% { transform: translateY(-50%) rotate(360deg); }
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
         }
         
         .input-wrapper:focus-within {
@@ -819,6 +1880,55 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             box-shadow: 0 0 0 2px rgba(0, 123, 255, 0.4) !important;
             transition: box-shadow 0.2s ease;
         }
+
+        .button-icon {
+            position: relative;
+            color: inherit;
+        }
+
+        .button-icon::before {
+            content: '';
+            display: block;
+            width: var(--icon-size, 16px);
+            height: var(--icon-size, 16px);
+            background-color: currentColor;
+            mask-repeat: no-repeat;
+            mask-position: center;
+            mask-size: contain;
+            -webkit-mask-repeat: no-repeat;
+            -webkit-mask-position: center;
+            -webkit-mask-size: contain;
+        }
+
+        .icon-microphone::before {
+            mask-image: url('${WEBVIEW_ICON_URIS.microphone}');
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.microphone}');
+        }
+
+        .icon-stop::before {
+            mask-image: url('${WEBVIEW_ICON_URIS.stop}');
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.stop}');
+        }
+
+        .icon-spinner::before {
+            mask-image: url('${WEBVIEW_ICON_URIS.spinner}');
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.spinner}');
+        }
+
+        .icon-image::before {
+            mask-image: url('${WEBVIEW_ICON_URIS.image}');
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.image}');
+        }
+
+        .icon-send::before {
+            mask-image: url('${WEBVIEW_ICON_URIS.send}');
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.send}');
+        }
+
+        .icon-close::before {
+            mask-image: url('${WEBVIEW_ICON_URIS.close}');
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.close}');
+        }
         
         .attach-button {
             background: none;
@@ -835,7 +1945,11 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             justify-content: center;
             transition: all 0.2s ease;
         }
-        
+
+        .attach-button::before {
+            margin: 0 auto;
+        }
+
         .attach-button:hover {
             background: var(--vscode-button-hoverBackground);
             transform: scale(1.1);
@@ -860,6 +1974,10 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             justify-content: center;
             transition: all 0.2s ease;
             font-size: 14px;
+        }
+
+        .send-button::before {
+            margin: 0 auto;
         }
         
         .send-button:hover {
@@ -933,17 +2051,24 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
         }
         
         body.drag-over::after {
-            content: '\\f093';
+            content: '';
             position: fixed;
             top: 50%;
             left: 50%;
             transform: translate(-50%, -50%) translate(-120px, 0);
-            color: var(--vscode-badge-foreground);
-            font-size: 16px;
+            width: 18px;
+            height: 18px;
+            background-color: var(--vscode-badge-foreground);
             z-index: 1001;
             pointer-events: none;
-            font-family: 'Font Awesome 6 Free';
-            font-weight: 900;
+            mask-image: url('${WEBVIEW_ICON_URIS.drop}');
+            mask-repeat: no-repeat;
+            mask-position: center;
+            mask-size: contain;
+            -webkit-mask-image: url('${WEBVIEW_ICON_URIS.drop}');
+            -webkit-mask-repeat: no-repeat;
+            -webkit-mask-position: center;
+            -webkit-mask-size: contain;
         }
         
         /* Image preview styling */
@@ -985,6 +2110,11 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             font-size: 10px;
             transition: all 0.2s ease;
             flex-shrink: 0;
+            --icon-size: 10px;
+        }
+
+        .remove-image-btn::before {
+            margin: 0 auto;
         }
         
         .remove-image-btn:hover {
@@ -996,12 +2126,78 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
         .remove-image-btn:active {
             transform: scale(0.95);
         }
+
+        .image-preview-image {
+            display: block;
+            max-width: 200px;
+            max-height: 200px;
+            border-radius: 8px;
+            margin-top: 8px;
+        }
+
+        .image-meta {
+            margin-top: 8px;
+            font-size: 12px;
+            opacity: 0.7;
+        }
+
+        .mic-icon,
+        .attach-button,
+        .send-button,
+        .remove-image-btn {
+            appearance: none;
+            -webkit-appearance: none;
+        }
+
+        .mic-icon {
+            position: absolute;
+            left: 12px;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--vscode-input-placeholderForeground);
+            pointer-events: none;
+            opacity: 0.7;
+            transition: all 0.2s ease;
+            background: none;
+            border: none;
+            padding: 0;
+            margin: 0;
+            width: 18px;
+            height: 18px;
+            cursor: pointer;
+        }
+
+        .mic-icon.active {
+            color: #ff6b35;
+            pointer-events: auto;
+        }
+
+        .mic-icon.recording {
+            color: #ff3333;
+            animation: pulse 1.5s infinite;
+        }
+
+        .mic-icon.processing {
+            color: #ff6b35;
+        }
+
+        .mic-icon.processing::before {
+            animation: spin 1s linear infinite;
+        }
+
+        .mic-icon:focus-visible,
+        .attach-button:focus-visible,
+        .send-button:focus-visible,
+        .remove-image-btn:focus-visible {
+            outline: 1px solid var(--vscode-focusBorder);
+            outline-offset: 2px;
+        }
     </style>
 </head>
 <body>
     <div class="review-container">
         <div class="review-header">
-            <div class="review-title">${title}</div>
+            <div class="review-title" id="reviewTitle"></div>
             <div class="status-indicator" id="statusIndicator"></div>
             <div class="mcp-status" id="mcpStatus">Checking MCP...</div>
             <div class="review-author">by Lakshman Turlapati</div>
@@ -1022,21 +2218,19 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
         
         <div class="input-container" id="inputContainer">
             <div class="input-wrapper">
-                <i id="micIcon" class="fas fa-microphone mic-icon active" title="Click to speak"></i>
-                <textarea id="messageInput" class="message-input" placeholder="${mcpIntegration ? 'Cursor Agent is waiting for your response...' : 'Type your review or feedback...'}" rows="1"></textarea>
-                <button id="attachButton" class="attach-button" title="Upload image">
-                    <i class="fas fa-image"></i>
-                </button>
+                <button id="micIcon" class="mic-icon button-icon icon-microphone active" type="button"></button>
+                <textarea id="messageInput" class="message-input" placeholder="" rows="1"></textarea>
+                <button id="attachButton" class="attach-button button-icon icon-image" type="button"></button>
             </div>
-            <button id="sendButton" class="send-button" title="Send ${mcpIntegration ? 'response to Agent' : 'review'}">
-                <i class="fas fa-arrow-up"></i>
-            </button>
+            <button id="sendButton" class="send-button button-icon icon-send" type="button"></button>
         </div>
     </div>
 
-    <script>
+    <script nonce="${nonce}">
+        const popupConfig = ${popupConfig};
         const vscode = acquireVsCodeApi();
         
+        const reviewTitle = document.getElementById('reviewTitle');
         const messagesContainer = document.getElementById('messages');
         const messageInput = document.getElementById('messageInput');
         const sendButton = document.getElementById('sendButton');
@@ -1049,10 +2243,114 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
         
         let messageCount = 0;
         let mcpActive = true; // Default to true for better UX
-        let mcpIntegration = ${mcpIntegration};
+        let mcpIntegration = Boolean(popupConfig.mcpIntegration);
         let attachedImages = []; // Store uploaded images
         let isRecording = false;
         let mediaRecorder = null;
+
+        function setElementLabel(element, text) {
+            element.title = text;
+            element.setAttribute('aria-label', text);
+        }
+
+        function setInputPlaceholder(overrideText = null) {
+            if (typeof overrideText === 'string') {
+                messageInput.placeholder = overrideText;
+                return;
+            }
+
+            if (!mcpActive) {
+                messageInput.placeholder = popupConfig.placeholders.inactive;
+                return;
+            }
+
+            const baseText = mcpIntegration
+                ? popupConfig.placeholders.mcpBase
+                : popupConfig.placeholders.defaultBase;
+            messageInput.placeholder = attachedImages.length > 0
+                ? baseText + '... ' + attachedImages.length + ' image(s) attached'
+                : baseText + '...';
+        }
+
+        function setMicIconState(iconName, stateClass = '', titleText = popupConfig.titles.mic) {
+            let className = 'mic-icon button-icon active icon-' + iconName;
+            if (stateClass) {
+                className += ' ' + stateClass;
+            }
+
+            micIcon.className = className;
+            setElementLabel(micIcon, titleText);
+        }
+
+        function createElement(tagName, className = '', text = null) {
+            const element = document.createElement(tagName);
+            if (className) {
+                element.className = className;
+            }
+            if (text !== null) {
+                element.textContent = text;
+            }
+            return element;
+        }
+
+        function isSafeImageDataUrl(dataUrl) {
+            return typeof dataUrl === 'string' && /^data:image\\/[a-z0-9.+-]+;base64,/i.test(dataUrl);
+        }
+
+        function formatImageSize(size) {
+            const numericSize = Number(size);
+            if (!Number.isFinite(numericSize) || numericSize < 0) {
+                return '0.0';
+            }
+
+            return (numericSize / 1024).toFixed(1);
+        }
+
+        function createImagePreviewNode(imageData, imageId) {
+            const imagePreview = createElement('div', 'message system image-preview');
+            imagePreview.setAttribute('data-image-id', imageId);
+
+            const imageContainer = createElement('div', 'message-bubble image-container');
+            const imageHeader = createElement('div', 'image-header');
+            const imageFileName = createElement('span', 'image-filename', String(imageData.fileName || 'uploaded-image'));
+            const removeButton = createElement('button', 'remove-image-btn button-icon icon-close');
+            removeButton.type = 'button';
+            setElementLabel(removeButton, popupConfig.titles.removeImage);
+            removeButton.addEventListener('click', () => {
+                removeImage(imageId);
+            });
+
+            const previewImage = document.createElement('img');
+            previewImage.className = 'image-preview-image';
+            previewImage.alt = imageData.fileName
+                ? 'Uploaded image: ' + imageData.fileName
+                : 'Uploaded image';
+            previewImage.src = imageData.dataUrl;
+
+            const imageMeta = createElement(
+                'div',
+                'image-meta',
+                'Image ready to send (' + formatImageSize(imageData.size) + ' KB)'
+            );
+            const timeDiv = createElement('div', 'message-time', new Date().toLocaleTimeString());
+
+            imageHeader.appendChild(imageFileName);
+            imageHeader.appendChild(removeButton);
+            imageContainer.appendChild(imageHeader);
+            imageContainer.appendChild(previewImage);
+            imageContainer.appendChild(imageMeta);
+            imagePreview.appendChild(imageContainer);
+            imagePreview.appendChild(timeDiv);
+
+            return imagePreview;
+        }
+
+        document.title = popupConfig.title;
+        reviewTitle.textContent = popupConfig.title;
+        setElementLabel(attachButton, popupConfig.titles.attach);
+        setElementLabel(sendButton, popupConfig.titles.send);
+        setMicIconState('microphone', '', popupConfig.titles.micReady);
+        setInputPlaceholder();
         
         function updateMcpStatus(active) {
             mcpActive = active;
@@ -1064,7 +2362,8 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                 messageInput.disabled = false;
                 sendButton.disabled = false;
                 attachButton.disabled = false;
-                messageInput.placeholder = mcpIntegration ? 'Cursor Agent is waiting for your response...' : 'Type your review or feedback...';
+                micIcon.disabled = false;
+                setInputPlaceholder();
             } else {
                 statusIndicator.classList.remove('active');
                 mcpStatus.textContent = 'MCP Inactive';
@@ -1072,7 +2371,8 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                 messageInput.disabled = true;
                 sendButton.disabled = true;
                 attachButton.disabled = true;
-                messageInput.placeholder = 'MCP server is not active. Please start the server to enable input.';
+                micIcon.disabled = true;
+                setInputPlaceholder();
             }
         }
         
@@ -1168,6 +2468,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             
             messageInput.value = '';
             attachedImages = []; // Clear attached images
+            updateImageCounter();
             adjustTextareaHeight();
             
             // Ensure mic icon is visible after sending message
@@ -1182,28 +2483,16 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
         }
         
         function handleImageUploaded(imageData) {
-            // Add image to attachments with unique ID
-            const imageId = 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-            imageData.id = imageId;
-            attachedImages.push(imageData);
-            
-            // Show image preview in messages with remove button
-            const imagePreview = document.createElement('div');
-            imagePreview.className = 'message system image-preview';
-            imagePreview.setAttribute('data-image-id', imageId);
-            imagePreview.innerHTML = \`
-                <div class="message-bubble image-container">
-                    <div class="image-header">
-                        <span class="image-filename">\${imageData.fileName}</span>
-                        <button class="remove-image-btn" onclick="removeImage('\${imageId}')" title="Remove image">
-                            <i class="fas fa-times"></i>
-                        </button>
-                    </div>
-                    <img src="\${imageData.dataUrl}" style="max-width: 200px; max-height: 200px; border-radius: 8px; margin-top: 8px;" alt="Uploaded image">
-                    <div style="margin-top: 8px; font-size: 12px; opacity: 0.7;">Image ready to send (\${(imageData.size / 1024).toFixed(1)} KB)</div>
-                </div>
-                <div class="message-time">\${new Date().toLocaleTimeString()}</div>
-            \`;
+            if (!imageData || !isSafeImageDataUrl(imageData.dataUrl)) {
+                addMessage('❌ Invalid image data received', 'system', null, true);
+                return;
+            }
+
+            const imageId = 'img_' + Date.now() + '_' + Math.random().toString(36).slice(2, 11);
+            const imageRecord = Object.assign({}, imageData, { id: imageId });
+            attachedImages.push(imageRecord);
+
+            const imagePreview = createImagePreviewNode(imageRecord, imageId);
             messagesContainer.appendChild(imagePreview);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
             
@@ -1224,7 +2513,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             updateImageCounter();
             
             // Log removal
-            console.log(\`🗑️ Image removed: \${imageId}\`);
+            console.log('🗑️ Image removed from attachment list');
             vscode.postMessage({
                 command: 'logImageRemoved',
                 imageId: imageId
@@ -1233,14 +2522,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
         
         // Update image counter in input placeholder
         function updateImageCounter() {
-            const count = attachedImages.length;
-            const baseText = mcpIntegration ? 'Cursor Agent is waiting for your response' : 'Type your review or feedback';
-            
-            if (count > 0) {
-                messageInput.placeholder = \`\${baseText}... \${count} image(s) attached\`;
-            } else {
-                messageInput.placeholder = \`\${baseText}...\`;
-            }
+            setInputPlaceholder();
         }
         
         // Handle paste events for images with debounce to prevent duplicates
@@ -1298,7 +2580,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                     source: 'paste' // Mark as pasted image
                 };
                 
-                console.log(\`📋 Image pasted: \${fileName} (\${file.size} bytes)\`);
+                console.log('📋 Image pasted into attachment list');
                 
                 // Log the pasted image for MCP integration
                 vscode.postMessage({
@@ -1402,8 +2684,8 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                 micIcon.style.opacity = '0.7';
                 micIcon.style.pointerEvents = 'auto';
                 // Ensure proper mic icon state
-                if (!micIcon.classList.contains('fa-microphone')) {
-                    micIcon.className = 'fas fa-microphone mic-icon active';
+                if (!micIcon.classList.contains('icon-microphone')) {
+                    setMicIconState('microphone', '', popupConfig.titles.mic);
                 }
             }
         }
@@ -1427,8 +2709,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             
             isRecording = true;
             // Change icon to stop icon and add recording state
-            micIcon.className = 'fas fa-stop mic-icon recording';
-            micIcon.title = 'Recording... Click to stop';
+            setMicIconState('stop', 'recording', popupConfig.titles.recording);
             console.log('🎤 Recording started - UI updated to stop icon');
         }
         
@@ -1441,18 +2722,16 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             
             isRecording = false;
             // Change to processing state
-            micIcon.className = 'fas fa-spinner mic-icon processing';
-            micIcon.title = 'Processing speech...';
-            messageInput.placeholder = 'Processing speech... Please wait';
+            setMicIconState('spinner', 'processing', popupConfig.titles.processing);
+            setInputPlaceholder(popupConfig.placeholders.processing);
             console.log('🔄 Recording stopped - processing speech...');
         }
         
         function resetMicIcon() {
             // Reset to normal microphone state
             isRecording = false; // Ensure recording flag is cleared
-            micIcon.className = 'fas fa-microphone mic-icon active';
-            micIcon.title = 'Click to speak';
-            messageInput.placeholder = mcpIntegration ? 'Cursor Agent is waiting for your response...' : 'Type your review or feedback...';
+            setMicIconState('microphone', '', popupConfig.titles.mic);
+            setInputPlaceholder();
             
             // Force visibility based on input state
             if (messageInput.value.trim().length === 0) {
@@ -1517,7 +2796,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                     addMessage(message.text, message.type || 'system', message.toolData, message.plain || false);
                     if (message.mcpIntegration) {
                         mcpIntegration = true;
-                        messageInput.placeholder = 'Cursor Agent is waiting for your response...';
+                        setInputPlaceholder();
                     }
                     break;
                 case 'focus':
@@ -1534,14 +2813,15 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                     break;
                 case 'speechTranscribed':
                     // Handle speech-to-text result
-                    console.log('📝 Speech transcription received:', message);
+                    console.log('📝 Speech transcription received for active session');
                     if (message.transcription && message.transcription.trim()) {
                         messageInput.value = message.transcription.trim();
                         adjustTextareaHeight();
                         messageInput.focus();
-                        console.log('✅ Text injected into input:', message.transcription.trim());
+                        console.log('✅ Text injected into the input');
                         // Reset mic icon after successful transcription
                         resetMicIcon();
+                        toggleMicIcon();
                     } else if (message.error) {
                         console.error('❌ Speech transcription error:', message.error);
                         
@@ -1549,10 +2829,8 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                         addSpeechError(message.error);
                         
                         // Also show in placeholder briefly
-                        const originalPlaceholder = messageInput.placeholder;
-                        messageInput.placeholder = 'Speech failed - try again';
+                        setInputPlaceholder(popupConfig.placeholders.speechFailed);
                         setTimeout(() => {
-                            messageInput.placeholder = originalPlaceholder;
                             resetMicIcon();
                         }, 3000);
                     } else {
@@ -1561,10 +2839,8 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                         // Show helpful message in chat
                         addMessage('🎤 No speech detected - please speak clearly and try again', 'system', null, true);
                         
-                        const originalPlaceholder = messageInput.placeholder;
-                        messageInput.placeholder = 'No speech detected - try again';
+                        setInputPlaceholder(popupConfig.placeholders.noSpeech);
                         setTimeout(() => {
-                            messageInput.placeholder = originalPlaceholder;
                             resetMicIcon();
                         }, 3000);
                     }
@@ -1577,8 +2853,7 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
             // Always available since we're using SoX directly
             micIcon.style.opacity = '0.7';
             micIcon.style.pointerEvents = 'auto';
-            micIcon.title = 'Click to speak (SoX recording)';
-            micIcon.classList.add('active');
+            setMicIconState('microphone', '', popupConfig.titles.micReady);
             console.log('Speech recording available via SoX direct recording');
             
             // Ensure mic icon visibility on initialization
@@ -1587,9 +2862,6 @@ function getReviewGateHTML(title = "Review Gate", mcpIntegration = false) {
                 micIcon.style.pointerEvents = 'auto';
             }
         }
-        
-        // Make removeImage globally accessible for onclick handlers
-        window.removeImage = removeImage;
         
         // Initialize
         vscode.postMessage({ command: 'ready' });
@@ -1624,14 +2896,16 @@ function handleReviewMessage(text, attachments, triggerId, mcpIntegration, speci
     // Handle special cases for different tool types
     if (specialHandling === 'shutdown_mcp') {
         if (text.toUpperCase().includes('CONFIRM') || text.toUpperCase() === 'YES') {
-            logUserInput(`SHUTDOWN CONFIRMED: ${text}`, 'SHUTDOWN_CONFIRMED', triggerId);
+            logUserInput('', 'SHUTDOWN_CONFIRMED', triggerId, attachments, {
+                charCount: typeof text === 'string' ? text.length : 0
+            });
             
             // Send confirmation response
             if (chatPanel) {
                 setTimeout(() => {
                     chatPanel.webview.postMessage({
                         command: 'addMessage',
-                        text: `🛑 SHUTDOWN CONFIRMED: "${text}"\n\nMCP server shutdown has been approved by user.\n\nCursor Agent will proceed with graceful shutdown.`,
+                        text: `🛑 Shutdown approved: "${text}"\n\nMCP server shutdown has been approved by user.\n\nCursor Agent will proceed with graceful shutdown.`,
                         type: 'system'
                     });
                     
@@ -1640,21 +2914,23 @@ function handleReviewMessage(text, attachments, triggerId, mcpIntegration, speci
                         if (chatPanel) {
                             chatPanel.webview.postMessage({
                                 command: 'updateMcpStatus',
-                                active: false
+                                active: activeMcpSession ? true : false
                             });
                         }
                     }, 1000);
                 }, 500);
             }
         } else {
-            logUserInput(`SHUTDOWN ALTERNATIVE: ${text}`, 'SHUTDOWN_ALTERNATIVE', triggerId);
+            logUserInput('', 'SHUTDOWN_ALTERNATIVE', triggerId, attachments, {
+                charCount: typeof text === 'string' ? text.length : 0
+            });
             
             // Send alternative instructions response
             if (chatPanel) {
                 setTimeout(() => {
                     chatPanel.webview.postMessage({
                         command: 'addMessage',
-                        text: `💡 ALTERNATIVE INSTRUCTIONS: "${text}"\n\nYour instructions have been sent to the Cursor Agent instead of shutdown confirmation.\n\nThe Agent will process your alternative request.`,
+                        text: `💡 Alternate instructions received: "${text}"\n\nYour instructions have been sent to the Cursor Agent instead of shutdown confirmation.\n\nThe Agent will process your alternative request.`,
                         type: 'system'
                     });
                     
@@ -1663,7 +2939,7 @@ function handleReviewMessage(text, attachments, triggerId, mcpIntegration, speci
                         if (chatPanel) {
                             chatPanel.webview.postMessage({
                                 command: 'updateMcpStatus',
-                                active: false
+                                active: activeMcpSession ? true : false
                             });
                         }
                     }, 1000);
@@ -1671,14 +2947,16 @@ function handleReviewMessage(text, attachments, triggerId, mcpIntegration, speci
             }
         }
     } else if (specialHandling === 'ingest_text') {
-        logUserInput(`TEXT FEEDBACK: ${text}`, 'TEXT_FEEDBACK', triggerId);
+        logUserInput('', 'TEXT_FEEDBACK', triggerId, attachments, {
+            charCount: typeof text === 'string' ? text.length : 0
+        });
         
         // Send text feedback response
         if (chatPanel) {
             setTimeout(() => {
                 chatPanel.webview.postMessage({
                     command: 'addMessage',
-                    text: `🔄 TEXT INPUT PROCESSED: "${text}"\n\nYour feedback on the ingested text has been sent to the Cursor Agent.\n\nThe Agent will continue processing with your input.`,
+                    text: `🔄 Text input processed: "${text}"\n\nYour feedback on the ingested text has been sent to the Cursor Agent.\n\nThe Agent will continue processing with your input.`,
                     type: 'system'
                 });
                 
@@ -1687,17 +2965,13 @@ function handleReviewMessage(text, attachments, triggerId, mcpIntegration, speci
                     if (chatPanel) {
                         chatPanel.webview.postMessage({
                             command: 'updateMcpStatus',
-                            active: false
+                            active: activeMcpSession ? true : false
                         });
                     }
                 }, 1000);
             }, 500);
         }
     } else {
-        // Standard handling for other tools
-        // Log to output channel for persistence
-        outputChannel.appendLine(`${mcpIntegration ? 'MCP RESPONSE' : 'REVIEW'} SUBMITTED: ${text}`);
-        
         // Send standard response back to webview
         if (chatPanel) {
             setTimeout(() => {
@@ -1716,7 +2990,7 @@ function handleReviewMessage(text, attachments, triggerId, mcpIntegration, speci
                     if (chatPanel) {
                         chatPanel.webview.postMessage({
                             command: 'updateMcpStatus',
-                            active: false
+                            active: activeMcpSession ? true : false
                         });
                     }
                 }, 1000);
@@ -1740,7 +3014,7 @@ function handleFileAttachment(triggerId) {
             const filePaths = fileUris.map(uri => uri.fsPath);
             const fileNames = filePaths.map(fp => path.basename(fp));
             
-            logUserInput(`Files selected for review: ${fileNames.join(', ')}`, 'FILE_SELECTED', triggerId);
+            logUserInput('', 'FILE_SELECTED', triggerId, [], { fileCount: fileNames.length });
             
             if (chatPanel) {
                 chatPanel.webview.postMessage({
@@ -1787,7 +3061,7 @@ function handleImageUpload(triggerId) {
                         size: imageBuffer.length
                     };
                     
-                    logUserInput(`Image uploaded: ${fileName}`, 'IMAGE_UPLOADED', triggerId);
+                    logUserInput('', 'IMAGE_UPLOADED', triggerId, [], { imageCount: 1 });
                     
                     // Send image data to webview
                     if (chatPanel) {
@@ -1798,7 +3072,7 @@ function handleImageUpload(triggerId) {
                     }
                     
                 } catch (error) {
-                    console.log(`Error processing image ${fileName}: ${error.message}`);
+                    console.log(`Error processing selected image: ${error.message}`);
                     vscode.window.showErrorMessage(`Failed to process image: ${fileName}`);
                 }
             });
@@ -1822,121 +3096,137 @@ function getMimeType(fileName) {
 }
 
 async function handleSpeechToText(audioData, triggerId, isFilePath = false) {
+    const sessionTriggerId = resolveSpeechTriggerId(triggerId);
+
     try {
+        if (!sessionTriggerId) {
+            return;
+        }
+
+        const sessionContract = getSessionContract(sessionTriggerId);
+        if (!sessionContract) {
+            logMessage(`Rejected speech request without an active MCP session contract for ${sessionTriggerId}`);
+            cleanupSessionSpeechArtifacts(sessionTriggerId, 'Rejected unauthenticated speech request', {
+                removeAudioFiles: true
+            });
+            if (chatPanel) {
+                chatPanel.webview.postMessage({
+                    command: 'speechTranscribed',
+                    transcription: '',
+                    error: 'Speech transcription is only available for the active Review Gate session'
+                });
+            }
+            return;
+        }
+
+        if (activeMcpSession && activeMcpSession.triggerId !== sessionTriggerId) {
+            logMessage(`Ignoring speech request for stale trigger=${sessionTriggerId}`);
+            if (isFilePath && audioData && fs.existsSync(audioData)) {
+                fs.unlinkSync(audioData);
+            }
+            cleanupSessionSpeechArtifacts(sessionTriggerId, 'Ignored stale speech request', {
+                removeAudioFiles: true
+            });
+            return;
+        }
+
+        cleanupSessionSpeechArtifacts(sessionTriggerId, 'Preparing speech transcription');
+
         let tempAudioPath;
         
         if (isFilePath) {
-            // Audio data is already a file path
             tempAudioPath = audioData;
-            console.log(`Using existing audio file for transcription: ${tempAudioPath}`);
+            logMessage(`Using existing audio file for transcription file=${path.basename(tempAudioPath)}`);
         } else {
-            // Convert base64 audio data to buffer (legacy webview approach)
             const base64Data = audioData.split(',')[1];
             const audioBuffer = Buffer.from(base64Data, 'base64');
-            
-            // Save audio to temp file
-            tempAudioPath = getTempPath(`review_gate_audio_${triggerId}_${Date.now()}.wav`);
+            tempAudioPath = getSessionAudioPath(sessionTriggerId, Date.now());
             fs.writeFileSync(tempAudioPath, audioBuffer);
-            
-            console.log(`Audio saved for transcription: ${tempAudioPath}`);
+            logMessage(`Audio buffered for transcription file=${path.basename(tempAudioPath)}`);
         }
         
-        // Send to MCP server for transcription
         const transcriptionRequest = {
             timestamp: new Date().toISOString(),
             system: "review-gate-v2",
             editor: "cursor",
+            ...buildSessionEnvelope(sessionTriggerId, sessionContract),
             data: {
                 tool: "speech_to_text",
                 audio_file: tempAudioPath,
-                trigger_id: triggerId,
+                trigger_id: sessionTriggerId,
                 format: "wav"
             },
             mcp_integration: true
         };
         
-        const triggerFile = getTempPath(`review_gate_speech_trigger_${triggerId}.json`);
-        fs.writeFileSync(triggerFile, JSON.stringify(transcriptionRequest, null, 2));
+        const triggerFile = getSessionFilePath('speechTrigger', sessionTriggerId);
+        writeJsonAtomically(triggerFile, transcriptionRequest);
         
-        console.log(`Speech-to-text request sent: ${triggerFile}`);
+        logMessage(`Speech-to-text request sent trigger=${sessionTriggerId} file=${path.basename(triggerFile)}`);
         
-        // Poll for transcription result
-        const maxWaitTime = 30000; // 30 seconds
-        const pollInterval = 500; // 500ms
+        const maxWaitTime = 30000;
+        const pollInterval = 500;
         let waitTime = 0;
         
-        const pollForResult = setInterval(() => {
-            const resultFile = getTempPath(`review_gate_speech_response_${triggerId}.json`);
+        const pollForResult = setManagedInterval(() => {
+            const resultFile = getSessionFilePath('speechResponse', sessionTriggerId);
+
+            if (!isSpeechSessionCurrent(sessionTriggerId)) {
+                clearManagedInterval(pollForResult);
+                cleanupSessionSpeechArtifacts(sessionTriggerId, 'Ignored speech result for inactive session');
+                return;
+            }
             
             if (fs.existsSync(resultFile)) {
                 try {
-                    const result = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+                    const result = validateSessionEnvelope(readJsonFileSafely(resultFile), {
+                        expectedSource: 'review_gate_whisper',
+                        expectedTriggerId: sessionTriggerId,
+                        expectedSession: sessionContract
+                    });
                     
                     if (result.transcription) {
-                        // Send transcription back to webview
-                        if (chatPanel) {
+                        if (chatPanel && isSpeechSessionCurrent(sessionTriggerId)) {
                             chatPanel.webview.postMessage({
                                 command: 'speechTranscribed',
                                 transcription: result.transcription
                             });
                         }
                         
-                        console.log(`Speech transcribed: ${result.transcription}`);
-                        logUserInput(`Speech transcribed: ${result.transcription}`, 'SPEECH_TRANSCRIBED', triggerId);
+                        logMessage(`Speech transcription received trigger=${sessionTriggerId} chars=${result.transcription.length}`);
+                        logUserInput('', 'SPEECH_TRANSCRIBED', sessionTriggerId);
                     }
                     
-                    // Cleanup - let MCP server handle audio file cleanup to avoid race conditions
-                    try {
-                        fs.unlinkSync(resultFile);
-                        console.log('✅ Cleaned up speech response file');
-                    } catch (e) {
-                        console.log(`Could not clean up response file: ${e.message}`);
-                    }
-                    
-                    try {
-                        fs.unlinkSync(triggerFile);
-                        console.log('✅ Cleaned up speech trigger file');
-                    } catch (e) {
-                        console.log(`Could not clean up trigger file: ${e.message}`);
-                    }
-                    
-                    // Note: Audio file cleanup is handled by MCP server to avoid race conditions
-                    
+                    removeSessionFile(resultFile, 'Cleaned up speech response file');
+                    removeSessionFile(triggerFile, 'Cleaned up speech trigger file');
                 } catch (error) {
-                    console.log(`Error reading transcription result: ${error.message}`);
+                    logMessage(`Error reading transcription result: ${error.message}`);
                 }
                 
-                clearInterval(pollForResult);
+                clearManagedInterval(pollForResult);
             }
             
             waitTime += pollInterval;
             if (waitTime >= maxWaitTime) {
-                console.log('Speech-to-text timeout');
-                if (chatPanel) {
+                logMessage(`Speech-to-text timeout trigger=${sessionTriggerId}`);
+                if (chatPanel && isSpeechSessionCurrent(sessionTriggerId)) {
                     chatPanel.webview.postMessage({
                         command: 'speechTranscribed',
-                        transcription: '' // Empty transcription on timeout
+                        transcription: ''
                     });
                 }
-                clearInterval(pollForResult);
-                
-                // Cleanup on timeout - only clean up trigger file
-                try {
-                    fs.unlinkSync(triggerFile);
-                    console.log('✅ Cleaned up trigger file on timeout');
-                } catch (e) {
-                    console.log(`Could not clean up trigger file on timeout: ${e.message}`);
-                }
-                // Note: Audio file cleanup handled by MCP server or OS temp cleanup
+                clearManagedInterval(pollForResult);
+                cleanupSessionSpeechArtifacts(sessionTriggerId, 'Speech transcription timeout');
             }
         }, pollInterval);
         
     } catch (error) {
-        console.log(`Speech-to-text error: ${error.message}`);
-        if (chatPanel) {
+        logMessage(`Speech-to-text error: ${error.message}`);
+        cleanupSessionSpeechArtifacts(sessionTriggerId, 'Speech transcription error');
+        if (chatPanel && (!sessionTriggerId || isSpeechSessionCurrent(sessionTriggerId))) {
             chatPanel.webview.postMessage({
                 command: 'speechTranscribed',
-                transcription: '' // Empty transcription on error
+                transcription: ''
             });
         }
     }
@@ -1966,7 +3256,7 @@ async function validateSoxSetup() {
                 console.log(`✅ SoX found: ${soxVersion.trim()}`);
                 
                 // Test microphone access with a very short recording
-                const testFile = getTempPath(`review_gate_test_${Date.now()}.wav`);
+                const testFile = path.join(getRuntimeRoot(), `review_gate_test_${Date.now()}.wav`);
                 const micTestProcess = spawn('sox', ['-d', '-r', '16000', '-c', '1', testFile, 'trim', '0', '0.1'], { stdio: 'pipe' });
                 
                 let testError = '';
@@ -2001,7 +3291,7 @@ async function validateSoxSetup() {
                 });
                 
                 // Timeout for microphone test
-                setTimeout(() => {
+                setManagedTimeout(() => {
                     try {
                         micTestProcess.kill('SIGTERM');
                         resolve({ success: false, error: 'Microphone test timed out' });
@@ -2014,7 +3304,7 @@ async function validateSoxSetup() {
             });
             
             // Timeout for version check
-            setTimeout(() => {
+            setManagedTimeout(() => {
                 try {
                     testProcess.kill('SIGTERM');
                     resolve({ success: false, error: 'SoX version check timed out' });
@@ -2029,6 +3319,11 @@ async function validateSoxSetup() {
 
 async function startNodeRecording(triggerId) {
     try {
+        const sessionTriggerId = resolveSpeechTriggerId(triggerId);
+        if (!sessionTriggerId) {
+            return;
+        }
+
         if (currentRecording) {
             console.log('Recording already in progress');
             // Send feedback to webview
@@ -2041,12 +3336,31 @@ async function startNodeRecording(triggerId) {
             }
             return;
         }
+
+        if (activeMcpSession && activeMcpSession.triggerId !== sessionTriggerId) {
+            console.log(`Ignoring recording start for stale trigger: ${sessionTriggerId}`);
+            if (chatPanel) {
+                chatPanel.webview.postMessage({
+                    command: 'speechTranscribed',
+                    transcription: '',
+                    error: 'Recording is only available for the active Review Gate session'
+                });
+            }
+            cleanupSessionSpeechArtifacts(sessionTriggerId, 'Ignored stale recording start', {
+                removeAudioFiles: true
+            });
+            return;
+        }
+
+        cleanupSessionSpeechArtifacts(sessionTriggerId, 'Starting speech recording', {
+            removeAudioFiles: true
+        });
         
         // Validate SoX setup before recording
-        console.log('🔍 Validating SoX and microphone setup...');
+        logMessage(`Validating SoX and microphone access trigger=${sessionTriggerId}`);
         const validation = await validateSoxSetup();
         if (!validation.success) {
-            console.log(`❌ SoX validation failed: ${validation.error}`);
+            logMessage(`SoX validation failed trigger=${sessionTriggerId}: ${validation.error}`);
             if (chatPanel) {
                 chatPanel.webview.postMessage({
                     command: 'speechTranscribed',
@@ -2056,12 +3370,12 @@ async function startNodeRecording(triggerId) {
             }
             return;
         }
-        console.log('✅ SoX validation successful - proceeding with recording');
+        logMessage(`SoX validation successful trigger=${sessionTriggerId}`);
         
         const timestamp = Date.now();
-        const audioFile = getTempPath(`review_gate_audio_${triggerId}_${timestamp}.wav`);
+        const audioFile = getSessionAudioPath(sessionTriggerId, timestamp);
         
-        console.log(`🎤 Starting SoX recording: ${audioFile}`);
+        logMessage(`Starting SoX recording trigger=${sessionTriggerId} file=${path.basename(audioFile)}`);
         
         // Use sox directly to record audio
         // sox -d -r 16000 -c 1 output.wav (let SoX auto-detect bit depth)
@@ -2072,19 +3386,22 @@ async function startNodeRecording(triggerId) {
             audioFile       // Output file
         ];
         
-        console.log(`🎤 Starting sox with args:`, soxArgs);
+        logMessage(`Launching sox process trigger=${sessionTriggerId} sample_rate=16000 channels=1`);
         
         // Spawn sox process
-        currentRecording = spawn('sox', soxArgs);
+        const recordingProcess = spawn('sox', soxArgs);
+        currentRecording = recordingProcess;
         
         // Store metadata
-        currentRecording.audioFile = audioFile;
-        currentRecording.triggerId = triggerId;
-        currentRecording.startTime = Date.now();
+        recordingProcess.audioFile = audioFile;
+        recordingProcess.triggerId = sessionTriggerId;
+        recordingProcess.startTime = Date.now();
+        recordingProcess.finalizeTimer = null;
+        recordingProcess.forceKillTimer = null;
         
         // Handle sox process events
-        currentRecording.on('error', (error) => {
-            console.log(`❌ SoX process error: ${error.message}`);
+        recordingProcess.on('error', (error) => {
+            logMessage(`SoX process error trigger=${sessionTriggerId}: ${error.message}`);
             if (chatPanel) {
                 chatPanel.webview.postMessage({
                     command: 'speechTranscribed',
@@ -2092,14 +3409,19 @@ async function startNodeRecording(triggerId) {
                     error: `Recording failed: ${error.message}`
                 });
             }
-            currentRecording = null;
+            cleanupSessionSpeechArtifacts(sessionTriggerId, 'Speech recording process error', {
+                removeAudioFiles: true
+            });
+            if (currentRecording && currentRecording.pid === recordingProcess.pid) {
+                currentRecording = null;
+            }
         });
         
-        currentRecording.stderr.on('data', (data) => {
-            console.log(`SoX stderr: ${data}`);
+        recordingProcess.stderr.on('data', (data) => {
+            logMessage(`SoX stderr trigger=${sessionTriggerId}: ${String(data).trim().slice(0, 120)}`);
         });
         
-        console.log(`✅ SoX recording started: PID ${currentRecording.pid}, file: ${audioFile}`);
+        logMessage(`SoX recording started trigger=${sessionTriggerId} pid=${recordingProcess.pid} file=${path.basename(audioFile)}`);
         
         // Send confirmation to webview that recording has started
         if (chatPanel) {
@@ -2110,7 +3432,7 @@ async function startNodeRecording(triggerId) {
         }
         
     } catch (error) {
-        console.log(`❌ Failed to start SoX recording: ${error.message}`);
+        logMessage(`Failed to start SoX recording: ${error.message}`);
         if (chatPanel) {
             chatPanel.webview.postMessage({
                 command: 'speechTranscribed',
@@ -2124,8 +3446,9 @@ async function startNodeRecording(triggerId) {
 
 function stopNodeRecording(triggerId) {
     try {
+        const sessionTriggerId = resolveSpeechTriggerId(triggerId);
         if (!currentRecording) {
-            console.log('No recording in progress');
+            logMessage('No recording in progress');
             if (chatPanel) {
                 chatPanel.webview.postMessage({
                     command: 'speechTranscribed',
@@ -2135,33 +3458,55 @@ function stopNodeRecording(triggerId) {
             }
             return;
         }
+
+        const recording = currentRecording;
+        if (!sessionTriggerId || recording.triggerId !== sessionTriggerId || !isSpeechSessionCurrent(recording.triggerId)) {
+            logMessage(`Discarding stale recording trigger=${recording.triggerId}`);
+            cancelActiveRecording('Discarded stale recording', recording.triggerId);
+            cleanupSessionSpeechArtifacts(recording.triggerId, 'Discarded stale recording cleanup', {
+                removeAudioFiles: true
+            });
+            return;
+        }
         
-        const audioFile = currentRecording.audioFile;
-        const recordingPid = currentRecording.pid;
-        console.log(`🛑 Stopping SoX recording: PID ${recordingPid}, file: ${audioFile}`);
+        currentRecording = null;
+        const audioFile = recording.audioFile;
+        const recordingPid = recording.pid;
+        logMessage(`Stopping SoX recording trigger=${sessionTriggerId} pid=${recordingPid} file=${path.basename(audioFile)}`);
         
         // Stop the sox process by sending SIGTERM
-        currentRecording.kill('SIGTERM');
+        recording.kill('SIGTERM');
         
         // Wait for process to exit and file to be finalized
-        currentRecording.on('exit', (code, signal) => {
-            console.log(`📝 SoX process exited with code: ${code}, signal: ${signal}`);
+        recording.on('exit', (code, signal) => {
+            logMessage(`SoX process exited trigger=${sessionTriggerId} code=${code} signal=${signal}`);
+            if (recording.forceKillTimer) {
+                clearManagedTimeout(recording.forceKillTimer);
+            }
             
             // Give a moment for file system to sync
-            setTimeout(() => {
-                console.log(`📝 Checking for audio file: ${audioFile}`);
+            recording.finalizeTimer = setManagedTimeout(() => {
+                logMessage(`Checking finalized audio file trigger=${sessionTriggerId} file=${path.basename(audioFile)}`);
+
+                if (!isSpeechSessionCurrent(sessionTriggerId)) {
+                    logMessage(`Ignoring finalized recording for inactive session trigger=${sessionTriggerId}`);
+                    cleanupSessionSpeechArtifacts(sessionTriggerId, 'Ignored stale recording result', {
+                        removeAudioFiles: true
+                    });
+                    return;
+                }
                 
                 if (fs.existsSync(audioFile)) {
                     const stats = fs.statSync(audioFile);
-                    console.log(`✅ Audio file created: ${audioFile} (${stats.size} bytes)`);
+                    logMessage(`Audio file created trigger=${sessionTriggerId} file=${path.basename(audioFile)} bytes=${stats.size}`);
                     
                     // Check minimum file size (more generous for SoX)
                     if (stats.size > 500) {
-                        console.log(`🎤 Audio file ready for transcription: ${audioFile} (${stats.size} bytes)`);
+                        logMessage(`Audio file ready for transcription trigger=${sessionTriggerId} file=${path.basename(audioFile)} bytes=${stats.size}`);
                         // Send to MCP server for transcription
-                        handleSpeechToText(audioFile, triggerId, true);
+                        handleSpeechToText(audioFile, sessionTriggerId, true);
                     } else {
-                        console.log('⚠️ Audio file too small, probably no speech detected');
+                        logMessage(`Audio file too small for transcription trigger=${sessionTriggerId} file=${path.basename(audioFile)} bytes=${stats.size}`);
                         if (chatPanel) {
                             chatPanel.webview.postMessage({
                                 command: 'speechTranscribed',
@@ -2173,11 +3518,11 @@ function stopNodeRecording(triggerId) {
                         try {
                             fs.unlinkSync(audioFile);
                         } catch (e) {
-                            console.log(`Could not clean up small file: ${e.message}`);
+                            logMessage(`Could not clean up small audio file: ${e.message}`);
                         }
                     }
                 } else {
-                    console.log('❌ Audio file was not created');
+                    logMessage(`Audio file was not created trigger=${sessionTriggerId}`);
                     if (chatPanel) {
                         chatPanel.webview.postMessage({
                             command: 'speechTranscribed',
@@ -2186,21 +3531,21 @@ function stopNodeRecording(triggerId) {
                         });
                     }
                 }
-                
-                currentRecording = null;
             }, 1000); // Wait 1 second for file system sync
         });
         
         // Set a timeout in case the process doesn't exit gracefully
-        setTimeout(() => {
-            if (currentRecording && currentRecording.pid) {
-                console.log(`⚠️ Force killing SoX process: ${currentRecording.pid}`);
+        recording.forceKillTimer = setManagedTimeout(() => {
+            if (recording.pid) {
+                console.log(`⚠️ Force killing SoX process: ${recording.pid}`);
                 try {
-                    currentRecording.kill('SIGKILL');
+                    recording.kill('SIGKILL');
                 } catch (e) {
                     console.log(`Could not force kill: ${e.message}`);
                 }
-                currentRecording = null;
+                cleanupSessionSpeechArtifacts(sessionTriggerId, 'Force cleaned speech recording', {
+                    removeAudioFiles: true
+                });
             }
         }, 3000);
         
@@ -2221,12 +3566,18 @@ function deactivate() {
     // Silent deactivation
     
     if (reviewGateWatcher) {
-        clearInterval(reviewGateWatcher);
+        clearManagedInterval(reviewGateWatcher);
+        reviewGateWatcher = null;
     }
     
     if (statusCheckInterval) {
-        clearInterval(statusCheckInterval);
+        clearManagedInterval(statusCheckInterval);
+        statusCheckInterval = null;
     }
+
+    cancelActiveRecording('Extension deactivated');
+    cleanupStaleSessionFiles(0);
+    clearManagedTimers();
     
     if (outputChannel) {
         outputChannel.dispose();
@@ -2235,5 +3586,24 @@ function deactivate() {
 
 module.exports = {
     activate,
-    deactivate
+    deactivate,
+    __testHooks: Object.freeze({
+        resetState,
+        processTriggerFile,
+        openReviewGatePopup,
+        handleImageUpload,
+        writeSessionResponse,
+        writeSessionResult,
+        validateSessionEnvelope,
+        validateInitialTriggerEnvelope,
+        getRuntimeRoot,
+        getSessionsRoot,
+        getSessionPath,
+        getSessionDir,
+        getSessionFilePath,
+        getExistingSessionFilePath,
+        getStatusFilePath,
+        getRuntimeSecretPath,
+        getSessionAudioPath
+    })
 }; 

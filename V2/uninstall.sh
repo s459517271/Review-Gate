@@ -24,6 +24,9 @@ log_warning() { echo -e "${YELLOW}WARNING: $1${NC}"; }
 log_step() { echo -e "${WHITE}$1${NC}"; }
 log_header() { echo -e "${BLUE}$1${NC}"; }
 
+# Get script directory
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
+
 log_header "Review Gate V2 - Uninstaller"
 log_header "============================="
 echo ""
@@ -48,11 +51,17 @@ fi
 CURSOR_MCP_FILE="$HOME/.cursor/mcp.json"
 if [[ -f "$CURSOR_MCP_FILE" ]]; then
     # Create backup
-    cp "$CURSOR_MCP_FILE" "$CURSOR_MCP_FILE.backup"
-    
-    # Remove review-gate-v2 entry (simple approach - remove entire config)
-    echo '{"mcpServers":{}}' > "$CURSOR_MCP_FILE"
-    log_success "Removed MCP configuration (backup created)"
+    MCP_BACKUP_FILE="$CURSOR_MCP_FILE.backup"
+    cp "$CURSOR_MCP_FILE" "$MCP_BACKUP_FILE"
+
+    if python3 "$SCRIPT_DIR/update_mcp_config.py" remove --config "$CURSOR_MCP_FILE" --server-name review-gate-v2; then
+        log_success "Removed review-gate-v2 from MCP configuration (backup created)"
+    else
+        cp "$MCP_BACKUP_FILE" "$CURSOR_MCP_FILE"
+        log_error "Failed to update MCP configuration safely"
+        log_info "Original MCP configuration restored from backup"
+        exit 1
+    fi
 fi
 
 # Remove global rule - Cross-platform directory detection
@@ -62,9 +71,11 @@ elif [[ "$(uname)" == "Linux" ]]; then
     CURSOR_RULES_DIR="$HOME/.config/Cursor/User/rules"
 fi
 
-if [[ -n "$CURSOR_RULES_DIR" ]] && [[ -f "$CURSOR_RULES_DIR/ReviewGate.mdc" ]]; then
-    rm "$CURSOR_RULES_DIR/ReviewGate.mdc"
-    log_success "Removed global rule"
+RULE_FILENAME="ReviewGateV2.mdc"
+RULE_FILE="$CURSOR_RULES_DIR/$RULE_FILENAME"
+if [[ -n "$CURSOR_RULES_DIR" ]] && [[ -f "$RULE_FILE" ]]; then
+    rm "$RULE_FILE"
+    log_success "Removed global rule: $RULE_FILE"
 fi
 
 # Clean up temp files from both old (/tmp) and new (system temp) locations
@@ -101,7 +112,7 @@ echo ""
 log_header "What was removed:"
 log_step "   - Installation directory: $REVIEW_GATE_DIR"
 log_step "   - MCP server configuration entry"
-log_step "   - Global rule file: $CURSOR_RULES_DIR/ReviewGate.mdc"
+log_step "   - Global rule file: $RULE_FILE"
 log_step "   - Temporary files from system directories"
 if [[ "$EXTENSION_REMOVED" == true ]]; then
     log_step "   - Cursor extension (removed automatically)"
